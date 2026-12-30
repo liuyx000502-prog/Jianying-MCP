@@ -361,7 +361,7 @@ def main() -> None:
                         break
                 except Exception:
                     time.sleep(0.2)
-            assert '"local-jianying-mcp"' in resp_text and '"3.5.0"' in resp_text, resp_text
+            assert '"local-jianying-mcp"' in resp_text and '"3.7.0"' in resp_text, resp_text
         finally:
             http_proc.terminate()
             try:
@@ -370,7 +370,7 @@ def main() -> None:
                 http_proc.kill()
 
         env_state = json.loads(server.get_environment_state())
-        assert env_state["version"] == "3.5.0"
+        assert env_state["version"] == "3.7.0"
         assert "streamable-http" in env_state["supported_transports"]
         assert "cli-oneshot" in env_state["supported_transports"]
 

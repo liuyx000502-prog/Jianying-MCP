@@ -186,7 +186,10 @@ def apply_linked_keyframes(
         if node["track_type"] == "text" and prop in presets.TEXT_UNSUPPORTED_KF_PROPS:
             raise ValueError(f"文字节点不支持属性 {prop}")
         st = float(spec.get("start_time_sec", 0.0))
-        et = min(dur, float(spec.get("end_time_sec", dur)))
+        raw_et = float(spec.get("end_time_sec", dur))
+        if not (math.isfinite(st) and math.isfinite(raw_et)) or st < 0.0 or raw_et <= st or st >= dur:
+            raise ValueError(f"关键帧时间区间 [{st}, {raw_et}] 无效或超出片段时长 {dur}s")
+        et = min(dur, raw_et)
         sv = float(spec["start_value"])
         ev = float(spec["end_value"])
         easing = str(spec.get("easing", "ease_in_out_quad"))
@@ -292,12 +295,19 @@ def set_node_speed_curve(
     # 若要求同步同起止时间关联音频，检查并同步时长
     synced_audio: list[str] = []
     if sync_linked_audio and node["track_type"] == "video":
+        import copy as _copy
         for other in project["nodes"]:
             if other["track_type"] == "audio" and abs(float(other["start_sec"]) - st) < 0.02 and abs(float(other["duration_sec"]) - old_dur) < 0.05:
-                other["speed_curve"] = dict(node["speed_curve"])
+                if other.get("locked_frames"):
+                    continue
+                other["speed_curve"] = _copy.deepcopy(node["speed_curve"])
                 other["speed"] = new_eff_spd
                 other["duration_sec"] = round(new_dur, 9)
                 other.pop("duration_frames", None)
+                if old_dur > 0 and other.get("volume_keyframes"):
+                    a_ratio = new_dur / old_dur
+                    for vkf in other["volume_keyframes"]:
+                        vkf["time_offset_sec"] = round(min(new_dur, max(0.0, float(vkf["time_offset_sec"]) * a_ratio)), 6)
                 synced_audio.append(other["node_id"])
 
     engine.save_project(project)

@@ -7,7 +7,7 @@ from PIL import Image
 from io import BytesIO
 
 def run(args, timeout=180):
-    p=subprocess.run(args, capture_output=True, timeout=timeout, creationflags=0x08000000)
+    p=subprocess.run(args, capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if p.returncode:
         raise ValueError(p.stderr.decode('utf8','replace')[-600:])
     return p
@@ -222,7 +222,13 @@ def inspect_output(project, file_path, freeze, black, tolerance, black_frames=1,
         if k=='start': start=float(t)
         elif start is not None:
             event('freeze',start,float(t));start=None
-    if start is not None: event('freeze',start,float(v.get('duration') or E.inspect_media(f)['duration_sec']))
+    if start is not None:
+        raw_dur = v.get('duration')
+        try:
+            end_dur = float(raw_dur) if raw_dur not in (None, '', 'N/A') else float(E.inspect_media(f)['duration_sec'])
+        except (TypeError, ValueError):
+            end_dur = float(E.inspect_media(f)['duration_sec'])
+        event('freeze',start,end_dur)
     return dict(
         decoded=True,
         alerts=alerts[:200],
@@ -289,6 +295,8 @@ def change(project_id,expected_revision,actions,commit,restore=''):
         snap=json.loads((root/(restore+'.json')).read_text('utf8'))
         if snap['project_id']!=p['project_id']: raise ValueError('工程不匹配')
         for key in ('nodes','width','height','fps'): p[key]=snap[key]
+        if 'fps_rational' in snap: p['fps_rational']=snap['fps_rational']
+        else: p.pop('fps_rational', None)
     for act in actions:
         n=by[act['node_id']]; op=act['op']
         if op=='frame':frame(n,act['points'])
@@ -325,8 +333,14 @@ def evidence(p,file_path,node_id,reference):
     paths=[file_path]+([reference] if reference else [])
     def last_frame(x):
         meta=E.inspect_media(x)
-        video=json.loads(run([E.get_ffprobe_path(),'-v','error','-select_streams','v:0','-show_entries','stream=duration','-of','json',meta['path']]).stdout)['streams'][0]
-        return float(video.get('duration') or meta['duration_sec'])-1.1/float(meta.get('fps') or p['fps'])
+        st_list=json.loads(run([E.get_ffprobe_path(),'-v','error','-select_streams','v:0','-show_entries','stream=duration','-of','json',meta['path']]).stdout).get('streams') or []
+        if not st_list: raise ValueError(f'文件无视频流: {x}')
+        raw_d = st_list[0].get('duration')
+        try:
+            dur_val = float(raw_d) if raw_d not in (None, '', 'N/A') else float(meta['duration_sec'])
+        except (TypeError, ValueError):
+            dur_val = float(meta['duration_sec'])
+        return dur_val-1.1/float(meta.get('fps') or p['fps'])
     last=min(last_frame(x) for x in paths)
     if s>last or s+d>last+3*dt:raise ValueError('视频未覆盖节点')
     times=sorted(set(round(max(0,min(last,t)),5) for t in (s,s+min(.12,d/4),s+d/2,s+d-min(.12,d/4),s+d-dt,s+d+.06)))

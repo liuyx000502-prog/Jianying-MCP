@@ -67,7 +67,7 @@ if __name__ == "__main__":
             bridge_off = native_bridge.discover_http_bridge()
             assert bridge_off["available"] is False
             env_state = json.loads(server.get_environment_state())
-            assert env_state["version"] == "3.5.0"
+            assert env_state["version"] == "3.7.0"
             assert env_state["native_capabilities"]["zero_credit_firewall"] is True
             assert env_state["native_capabilities"]["lyra_offline_engine"]["available"] is False
             assert env_state["native_capabilities"]["native_http_bridge"]["available"] is False

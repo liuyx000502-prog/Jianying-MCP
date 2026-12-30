@@ -118,21 +118,41 @@ def wrap_chinese_subtitle(
 
 
 def _build_word_timings_evenly(text: str, start_sec: float, duration_sec: float) -> list[dict[str, Any]]:
-    tokens = [t for t in _TOKEN_RE.findall(text) if t.strip() and t not in _TRAILING_PUNCT and t not in _LEADING_PUNCT]
-    if not tokens:
+    raw_tokens = _TOKEN_RE.findall(text)
+    if not raw_tokens:
         return []
-    weights = [max(0.5, _visual_width(t)) for t in tokens]
+    # 保留完整字符覆盖：标点与空白/换行优先归并到前词（首部则归并到后词），确保 "".join == text 兼容 caption_animation
+    grouped: list[str] = []
+    leading_buf = ""
+    for tok in raw_tokens:
+        is_sep = (not tok.strip()) or tok in _TRAILING_PUNCT or tok in _LEADING_PUNCT
+        if is_sep:
+            if grouped:
+                grouped[-1] += tok
+            else:
+                leading_buf += tok
+        else:
+            grouped.append(leading_buf + tok)
+            leading_buf = ""
+    if leading_buf:
+        if grouped:
+            grouped[-1] += leading_buf
+        else:
+            grouped.append(leading_buf)
+    weights = [max(0.5, _visual_width(t)) for t in grouped]
     total_w = sum(weights)
     cursor = float(start_sec)
+    end_limit = float(start_sec) + float(duration_sec)
     out: list[dict[str, Any]] = []
-    for tok, w in zip(tokens, weights):
+    for i, (tok, w) in enumerate(zip(grouped, weights)):
         seg_d = float(duration_sec) * (w / total_w)
+        seg_end = end_limit if i == len(grouped) - 1 else (cursor + seg_d)
         out.append({
             "text": tok,
             "start_sec": round(cursor, 4),
-            "end_sec": round(cursor + seg_d, 4),
+            "end_sec": round(seg_end, 4),
         })
-        cursor += seg_d
+        cursor = seg_end
     return out
 
 
@@ -160,23 +180,67 @@ def format_chinese_subtitles(
         new_text = wrapped["wrapped_text"]
 
         new_ranges = list(n.get("style_ranges") or [])
-        if highlight_keywords:
+        if highlight_keywords is not None:
             new_ranges = []
+            # 去掉换行后的映射表，支持关键词被断句 \n 劈开时拆分为连续多段 range
+            clean_chars: list[str] = []
+            idx_map: list[int] = []
+            for ci, ch in enumerate(new_text):
+                if ch != "\n":
+                    clean_chars.append(ch)
+                    idx_map.append(ci)
+            clean_text = "".join(clean_chars)
             for kw_cfg in highlight_keywords:
                 kw = str(kw_cfg.get("keyword") or "")
                 if not kw:
                     continue
                 pos = 0
                 while True:
-                    idx = new_text.find(kw, pos)
+                    idx = clean_text.find(kw, pos)
                     if idx < 0:
                         break
-                    sr: dict[str, Any] = {"start": idx, "end": idx + len(kw)}
-                    for f in ("color_hex", "font_size", "bold", "italic", "underline"):
-                        if kw_cfg.get(f) is not None:
-                            sr[f] = kw_cfg[f]
-                    new_ranges.append(sr)
+                    orig_indices = idx_map[idx : idx + len(kw)]
+                    # 按连续区间切分（遇到 \n 断开为两个不跨换行的 range）
+                    seg_start = orig_indices[0]
+                    seg_prev = orig_indices[0]
+                    spans: list[tuple[int, int]] = []
+                    for oi in orig_indices[1:]:
+                        if oi == seg_prev + 1:
+                            seg_prev = oi
+                        else:
+                            spans.append((seg_start, seg_prev + 1))
+                            seg_start = oi
+                            seg_prev = oi
+                    spans.append((seg_start, seg_prev + 1))
+                    for sa, sb in spans:
+                        sr: dict[str, Any] = {"start": sa, "end": sb}
+                        for f in ("color_hex", "font_size", "bold", "italic", "underline"):
+                            if kw_cfg.get(f) is not None:
+                                sr[f] = kw_cfg[f]
+                        new_ranges.append(sr)
                     pos = idx + len(kw)
+        elif new_text != orig_text and new_ranges:
+            # 文本因断句变化但未传 highlight_keywords，按非空白/非换行字符偏移重映射旧 style_ranges
+            old_pos_to_clean: dict[int, int] = {}
+            ci_old = 0
+            for idx_o, ch_o in enumerate(orig_text):
+                old_pos_to_clean[idx_o] = ci_old
+                if ch_o not in ("\n", "\r"):
+                    ci_old += 1
+            old_pos_to_clean[len(orig_text)] = ci_old
+            clean_to_new: list[int] = []
+            for idx_n, ch_n in enumerate(new_text):
+                if ch_n not in ("\n", "\r"):
+                    clean_to_new.append(idx_n)
+            remapped: list[dict[str, Any]] = []
+            for sr in new_ranges:
+                ca = old_pos_to_clean.get(max(0, min(len(orig_text), int(sr.get("start", 0)))), 0)
+                cb = old_pos_to_clean.get(max(0, min(len(orig_text), int(sr.get("end", 0)))), 0)
+                if cb > ca and ca < len(clean_to_new):
+                    na = clean_to_new[ca]
+                    nb = clean_to_new[min(cb - 1, len(clean_to_new) - 1)] + 1
+                    remapped.append({**sr, "start": na, "end": nb})
+            new_ranges = remapped
 
         new_wt = _build_word_timings_evenly(new_text, float(n["start_sec"]), float(n["duration_sec"])) if generate_word_timings else n.get("word_timings")
 
@@ -192,8 +256,8 @@ def format_chinese_subtitles(
             })
             if commit:
                 n["text"] = new_text
-                if new_ranges:
-                    n["style_ranges"] = new_ranges
+                if highlight_keywords is not None or new_ranges != (n.get("style_ranges") or []):
+                    n["style_ranges"] = new_ranges if new_ranges else None
                 if new_wt is not None:
                     n["word_timings"] = new_wt
 
@@ -307,7 +371,7 @@ def inspect_subtitle_layout(
             cinfo = _sample_region_contrast(
                 ref_vid, mid_t,
                 float(n.get("transform_x", 0.0)), float(n.get("transform_y", -0.75)),
-                w_est, max(0.06, h_est),
+                w_est * 0.5, max(0.03, h_est * 0.5),
                 str(n.get("color_hex") or "#FFFFFF"),
             )
             if cinfo:

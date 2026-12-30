@@ -8,6 +8,8 @@ args=['-E','-s','-B','-X','utf8',str(root/'server.py'),'--transport','stdio']
 name='local-jianying'
 entry={'command':str(exe),'args':args}
 if __name__=='__main__':
+    from check_isolated import verify_package
+    verify_package()
     for path in (exe,root/'server.py',root/'runtime'/'ffmpeg.exe',root/'runtime'/'ffprobe.exe'):
         if not path.exists():raise SystemExit('文件不完整：'+str(path))
     for key in ('mcpServers','servers'):
@@ -29,7 +31,7 @@ if __name__=='__main__':
         print('剪映:',inst.get('version') or '未发现兼容版本','在线选材命令:',bool(inst.get('lyra_available')),flush=True)
         if inst.get('lyra_available') and '--offline' not in sys.argv:
             print('当前权益:',{'not_member':'无会员，跳过会员项','not_logged_in':'未登录','member':'有会员，仍需单项复核','unknown':'未核实，不自动取得会员项'}[online.membership()],flush=True)
-        subprocess.run([str(exe),*args[:-3],str(root/'wire.py'),'--generated'],check=True)
+        subprocess.run([str(exe),*args[:-3],str(root/'wire.py'),'--generated'],check=True,timeout=180)
     if "--register-codex" in sys.argv:
         import shutil
         cli=shutil.which("codex.exe")

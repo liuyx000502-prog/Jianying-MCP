@@ -13,7 +13,7 @@ if __name__=='__main__':
     os.environ.update(LOCAL_JIANYING_HOME=str(home),LOCAL_JIANYING_CACHE_DIR=str(cache),LOCAL_JIANYING_DRAFTS_DIR=str(drafts))
     import server
     from local_jianying_mcp import catalog,client_assets,panel,resources
-    assert importlib.metadata.version("local-jianying-mcp")=='3.5.0'
+    assert importlib.metadata.version("local-jianying-mcp")=='3.7.0'
     rid='9519865324789153123'
     loc=cache/'effect'/rid
     def write(v,n,c):

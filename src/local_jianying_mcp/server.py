@@ -33,6 +33,7 @@ import base64
 import json
 import os
 from functools import wraps
+from pathlib import Path
 import subprocess
 from typing import Any
 
@@ -40,13 +41,14 @@ import mcp.types as types
 from mcp.server.mcpserver import MCPServer
 
 from mcp.server.mcpserver.exceptions import ToolError
-from . import engine, client_assets, panel, online, dynamic
+from . import engine, client_assets, panel, online, dynamic, __version__
 
 mcp = MCPServer(
     name="local-jianying-mcp",
-    version="3.5.0",
+    version=__version__,
     instructions=(
-        "Local Jianying MCP 3.4：选定单项后 probe_online_resource → review_online_probe 目视审查 → apply_online_resource 或 add_selected_sticker → 新建同步、原生回看。binding 为空不表示不可用，优先按在线精确 ID 与 slots。包装前按意图调用 explore_online_resources 看未下载候选，先比较动态封面再决定。未知权限不能判定会员过期；禁止全库下载，封面不能用作作品素材。先试样后应用，原生回看；物理封死 /editor/task 与 /hub 计费路由。支持有理数帧级定位与 VFR 实测 PTS 剪辑（锁定帧不可静默移动）、三方手改保护与分支同步、动态区间/切点慢看及修改前后对照预览、单帧黑闪/淡出/暗景分类核验、批量素材增量分析与内容哈希重连、切点连续性帧证、多属性联动关键帧与变速曲线矩阵、中文智能断句与原生局部样式、真实人声活动闪避与 J/L-cut 及尾字截断检测、镜头调色测量与刻意色差保护、资源五态分离核查、A/B/C 多版本方案以及统一审片问题清单与外科返修。审美分歧交导演判断，未经确认不付费、不替换效果、不覆盖用户手改草稿。"
+        f"Local Jianying MCP {__version__}：批量编辑传唯一 request_id 和 expected_revision。重试复用原编号；saved_sync_failed 只核对同步，不重复添加。原生导出请求未确认先查询，不另起编号。"
+        "选定单项后 probe_online_resource → review_online_probe 目视审查 → apply_online_resource 或 add_selected_sticker → 新建同步、原生回看。binding 为空不表示不可用，优先按在线精确 ID 与 slots。包装前按意图调用 explore_online_resources 看未下载候选，先比较动态封面再决定。未知权限不能判定会员过期；禁止全库下载，封面不能用作作品素材。先试样后应用，原生回看；物理封死 /editor/task 与 /hub 计费路由。支持有理数帧级定位与 VFR 实测 PTS 剪辑（锁定帧不可静默移动）、三方手改保护与分支同步、动态区间/切点慢看及修改前后对照预览、单帧黑闪/淡出/暗景分类核验、批量素材增量分析与内容哈希重连、切点连续性帧证、多属性联动关键帧与变速曲线矩阵、中文智能断句与原生局部样式、真实人声活动闪避与 J/L-cut 及尾字截断检测、镜头调色测量与刻意色差保护、资源五态分离核查、A/B/C 多版本方案以及统一审片问题清单与外科返修。审美分歧交导演判断，未经确认不付费、不替换效果、不覆盖用户手改草稿。"
     ),
 )
 
@@ -60,7 +62,7 @@ def input_errors(fn):
     def wrapped(*args,**kw):
         try:
             return fn(*args,**kw)
-        except (ValueError,FileNotFoundError,KeyError,FileExistsError) as exc:
+        except (ValueError,FileNotFoundError,KeyError,FileExistsError,RuntimeError,OSError,subprocess.TimeoutExpired) as exc:
             raise ToolError(str(exc)) from exc
     return wrapped
 
@@ -72,7 +74,7 @@ def get_environment_state() -> str:
     drafts_dir, drafts_source = engine.detect_jianying_drafts_dir_with_source()
     return _ok(
         {
-            "version": "3.5.0",
+            "version": __version__,
             "track_roles": tracks.ROLES,
             "online_selection": "explore_online_resources",
             "online_types":list(online.KINDS),
@@ -136,14 +138,25 @@ def open_project(
     sync_info = None
     native_open = None
     if launch_jianying:
-        sync_info = engine.sync_to_jianying(project_id, allow_replace=False)
+        existing_draft = proj.get("last_synced_draft")
+        if existing_draft and Path(existing_draft).is_dir():
+            try:
+                sync_info = engine.sync_to_jianying(project_id, allow_replace=False)
+                open_name, open_path = sync_info["draft_name"], sync_info["draft_path"]
+            except ValueError as sync_exc:
+                sync_info = {"skipped_auto_sync": True, "reason": str(sync_exc), "draft_path": existing_draft, "draft_name": Path(existing_draft).name}
+                open_name, open_path = Path(existing_draft).name, existing_draft
+        else:
+            sync_info = engine.sync_to_jianying(project_id, allow_replace=False)
+            open_name, open_path = sync_info["draft_name"], sync_info["draft_path"]
         native_open = native_bridge.open_draft_in_jianying(
-            draft_name=sync_info["draft_name"],
-            draft_path=sync_info["draft_path"],
+            draft_name=open_name,
+            draft_path=open_path,
             launch_if_needed=True,
             side_by_side=side_by_side,
         )
         launched = bool(native_open.get("opened_directly") or native_open.get("launched_jianying"))
+        proj = engine.load_project(project_id)
     return _ok(
         {
             "project_id": proj["project_id"],
@@ -389,8 +402,8 @@ def auto_duck_bgm(
 def add_text_clip(
     project_id: str,
     text: str,
-    start_sec: float,
-    duration_sec: float,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
     track_name: str = "text_main",
     font_name: str | None = None,
     font_size: float | None = None,
@@ -530,29 +543,65 @@ def apply_edit_plan(
     plan: dict[str, Any],
     replace_existing: bool = False,
     auto_sync_jianying: bool = True,
+    request_id: str | None = None,
+    expected_revision: str | None = None,
 ) -> str:
-    """批量应用结构化多轨精剪计划（video_clips / audio_clips / text_clips），一键同步剪映草稿。"""
+    """批量应用 video_clips/audio_clips/text_clips。建议传唯一 request_id 及 find_nodes.revision；原参数重试不重复添加。
+    saved_sync_failed 表示工程已保存但同步未完成，只核对同步，不重放剪辑计划。"""
+    import re
     keys = {"video_clips", "audio_clips", "text_clips"}
-    if set(plan) - keys or not any(plan.values()):
-        raise ValueError("剪辑计划为空或包含未知字段")
+    if set(plan) - keys or not any(plan.values()) or any(not isinstance(x,list) for x in plan.values()):
+        raise ValueError("剪辑计划为空、含未知字段或片段列表格式有误")
+    if request_id is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",request_id):
+        raise ValueError("请提供有效的请求编号")
+    signature = engine.digest([plan,replace_existing,auto_sync_jianying,expected_revision])
     with engine.edit_batch(project_id) as proj:
+        current = engine.revision(proj)
+        old = proj.get("plan_receipts",{}).get(request_id) if request_id else None
+        if old:
+            if old["signature"] != signature:
+                raise ValueError("请求编号已用于其他剪辑计划")
+            return _ok(dict(status="already_applied",request_id=request_id,managed_saved=True,
+                            added=old["added"],applied_revision=old["revision"],revision=current,
+                            sync_result=None,message="未重复添加或同步。先核对当前版本及 preview_draft_sync。"))
+        if expected_revision is not None and expected_revision != current:
+            raise ValueError("时间线已变化，请重新 find_nodes")
         if replace_existing:
             proj["nodes"] = []
             engine.save_project(proj)
 
         added: dict[str, list[str]] = {"video": [], "audio": [], "text": []}
-        for vc in plan.get("video_clips", []):
+        for vc in (plan.get("video_clips") or []):
+            if not isinstance(vc, dict):
+                raise ValueError("video_clips 元素必须为对象(dict)")
             node = engine.add_video_clip(project_id=project_id, **vc)
             added["video"].append(node["node_id"])
-        for ac in plan.get("audio_clips", []):
+        for ac in (plan.get("audio_clips") or []):
+            if not isinstance(ac, dict):
+                raise ValueError("audio_clips 元素必须为对象(dict)")
             node = engine.add_audio_clip(project_id=project_id, **ac)
             added["audio"].append(node["node_id"])
-        for tc in plan.get("text_clips", []):
+        for tc in (plan.get("text_clips") or []):
+            if not isinstance(tc, dict):
+                raise ValueError("text_clips 元素必须为对象(dict)")
             node = engine.add_text_clip(project_id=project_id, **tc)
             added["text"].append(node["node_id"])
 
-    sync_res = json.loads(sync_to_jianying(project_id)) if auto_sync_jianying else None
-    return _ok({"added": added, "sync_result": sync_res})
+        rev = engine.revision(proj)
+        if request_id:
+            proj.setdefault("plan_receipts",{})[request_id] = dict(signature=signature,revision=rev,added=added)
+
+    result = dict(status="saved",managed_saved=True,added=added,request_id=request_id,
+                  revision=rev,sync_result=None)
+    if auto_sync_jianying:
+        try:
+            if engine.revision(engine.load_project(project_id)) != rev:
+                raise ValueError("计划已保存，但其他客户端又修改了时间线")
+            result["sync_result"] = json.loads(sync_to_jianying(project_id))
+        except (OSError,ValueError,RuntimeError,ToolError,subprocess.TimeoutExpired) as exc:
+            result.update(status="saved_sync_failed",sync_error=str(exc),
+                          message="剪辑已保存，不要重复添加。先 preview_draft_sync 核对，再单独处理同步。")
+    return _ok(result)
 
 
 @mcp.tool()
@@ -737,7 +786,7 @@ def revise_timeline(project_id: str, expected_revision: str, request_id: str,
             patch = change.get("patch")
             if isinstance(patch,dict):
                 try:
-                    patch=engine.normalize_patch(node,patch)
+                    patch=engine.normalize_patch(node,patch,project)
                 except ValueError as exc:
                     raise ToolError(str(exc)) from exc
             if (set(change) != {"node_id", "patch"} or not isinstance(patch, dict)
@@ -769,13 +818,14 @@ def export_subtitles(project_id: str, track_name: str = "text_subtitles", direct
 @mcp.tool()
 @input_errors
 def verify_export(project_id: str, file_path: str, resolution: str = "original",
-                  fps: int | None = None, require_audio: bool | None = None,
+                  fps: int | float | str | None = None, require_audio: bool | None = None,
                   full_decode: bool = False) -> str:
     """核对本地视频与托管时间线的规格、时长及音轨。可选全片解码，不判定画面内容或会员效果。"""
     project = engine.load_project(project_id)
     meta = engine.inspect_media(file_path)
     width, height = engine._resolve_resolution(project, resolution)
-    rate = project["fps"] if fps is None else fps
+    raw_rate = project.get("fps_rational") or project["fps"] if fps is None else fps
+    rate = float(timecode.fps_to_fraction(raw_rate)) if isinstance(raw_rate, str) else float(raw_rate)
     if rate <= 0:
         raise ToolError("帧率必须为正")
     if require_audio is None:
@@ -789,7 +839,8 @@ def verify_export(project_id: str, file_path: str, resolution: str = "original",
             raise ToolError("未找到 FFmpeg")
         run = subprocess.run([ffmpeg,"-nostdin","-v","error","-xerror","-i",meta["path"],
                               "-map","0:v:0","-map","0:a?","-f","null","-"],
-                             capture_output=True, encoding="utf8", errors="replace")
+                             capture_output=True, encoding="utf8", errors="replace",
+                             timeout=300, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         decoded = run.returncode == 0
         if not decoded:
             errors.append("解码失败 " + run.stderr[-400:])
@@ -1247,6 +1298,7 @@ def preview_timeline_visual(
             synced = proj.get("last_synced_draft")
             if not synced or not Path(synced).is_dir():
                 synced = engine.sync_to_jianying(project_id, allow_replace=False)["draft_path"]
+            info = engine._check_preview_revision(proj,synced)
             meta = native_bridge.render_lyra_preview(
                 draft_name_or_path=str(synced),
                 timestamps_sec=timestamps_sec,
@@ -1257,6 +1309,8 @@ def preview_timeline_visual(
                 short_side=short_side,
                 compare_without=compare_without,
             )
+            engine._verify_preview_revision(proj,synced,info)
+            meta["revision"] = info["project_revision"]
             if meta.get("grid_image_path"):
                 grid_file = Path(meta["grid_image_path"])
         else:
@@ -1307,8 +1361,8 @@ def add_selected_sticker(project_id:str,resource_id:str,start_sec:float,duration
     if not online.selected("sticker",resource_id):raise ValueError("缺少已验证单项包，先调用 download_official_material")
     if not math.isfinite(start_sec+duration_sec) or start_sec<0 or duration_sec<=0 or start_sec+duration_sec>max((n["start_sec"]+n["duration_sec"] for n in p["nodes"] if n["track_type"]=="video"),default=0):
         raise ValueError("贴纸须在画面区间内")
-    r=online.acquire("sticker",resource_id)
-    if r.get("status") not in ("local_package_only","cache_only"):return _ok(r)
+    r=online.acquire("sticker",resource_id,check_only=True)
+    if r.get("status")!="local_package_only":return _ok(r)
     taken={x["track_name"] for x in p["nodes"] if x["track_type"]=="sticker"}
     track=next("装饰"+str(i) for i in range(1,len(taken)+2) if "装饰"+str(i) not in taken)
     n=dict(node_id="stk_"+uuid.uuid4().hex[:10],track_name=track,track_type="sticker",selected_online=True,resource_id=resource_id,label=r["name"],start_sec=start_sec,duration_sec=duration_sec)
@@ -1448,7 +1502,7 @@ def inspect_delivery(
     detect_short_black: bool = True,
 ) -> str:
     """成片全量解码与异常核验。参数有效范围：black_seconds∈[0.001, 30]（24fps单帧约0.0417s）、black_frames∈[1, 720]、freeze_seconds∈[0.04, 120]、av_tolerance∈[0.005, 2]。默认开启逐帧短黑闪检测并区分单帧黑闪、正常淡入淡出黑场与暗景。"""
-    spec = json.loads(verify_export(project_id, file_path, resolution, int(round(float(timecode.fps_to_fraction(fps)))) if fps is not None else None, require_audio, False))
+    spec = json.loads(verify_export(project_id, file_path, resolution, fps, require_audio, False))
     p = engine.load_project(project_id)
     if spec['revision'] != engine.revision(p):
         raise ValueError('工程已变化')
@@ -1771,7 +1825,7 @@ def create_project_variant(
     from_variant: str | None = None,
     overwrite: bool = False,
 ) -> str:
-    """从工程基线分出独立 A/B/C 版本方案，共享素材引用零拷贝，独立修改互不影响。"""
+    """将托管时间线另存为独立版本，复用素材路径，不复制剪映独有字段。已同步工程新增节点不能原地合并时，仅在原明文草稿未变且身份可核实的情况下可另建版本。"""
     return _ok(variants.create_project_variant(project_id=project_id, variant_name=variant_name, note=note, from_variant=from_variant, overwrite=overwrite))
 
 
@@ -1851,7 +1905,7 @@ def effect_evidence(project_id:str,file_path:str,node_id:str,reference_file:str|
 
 
 def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="local-jianying-mcp V3.5.0")
+    parser = argparse.ArgumentParser(description=f"local-jianying-mcp V{__version__}")
     parser.add_argument(
         "--transport",
         choices=("stdio", "sse", "streamable-http"),
@@ -1925,7 +1979,14 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _run_cli_oneshot(args: argparse.Namespace) -> int:
     import anyio
+    import sys as _sys
     from pathlib import Path
+    for stream in (_sys.stdout, _sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
     async def _dispatch() -> int:
         if args.list_tools:
@@ -1938,7 +1999,7 @@ def _run_cli_oneshot(args: argparse.Namespace) -> int:
                 }
                 for t in tools
             ]
-            print(_ok({"version": "3.5.0", "count": len(payload), "tools": payload}))
+            print(_ok({"version": __version__, "count": len(payload), "tools": payload}))
             return 0
 
         raw_args: dict[str, Any] = {}

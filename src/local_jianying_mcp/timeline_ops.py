@@ -179,7 +179,7 @@ def _node_matches_scope(
         if role not in role_map:
             return False
         role_track = role_map[role]
-        tname = node.get("track_name", "")
+        tname = node.get("track_name", "").split(" #")[0]
         if tname != role_track and not tname.startswith(role_track + "_"):
             return False
     st = float(node["start_sec"])
@@ -207,8 +207,20 @@ def _ensure_unlocked(node: dict[str, Any], op: str) -> None:
         raise ValueError(f"节点 {node.get('node_id')} 已锁定帧(locked_frames=True)，禁止 {op} 静默改动其帧位置")
 
 
+def _clear_frame_fields(node: dict[str, Any], *, start: bool = False, duration: bool = False, source: bool = False) -> None:
+    if start:
+        node.pop("start_frame", None)
+    if duration:
+        node.pop("duration_frames", None)
+    if source:
+        node.pop("source_start_frame", None)
+        node.pop("source_start_us", None)
+
+
 def _split_node_at(node: dict[str, Any], split_at_sec: float) -> tuple[dict[str, Any], dict[str, Any]]:
     _ensure_unlocked(node, "split_clip")
+    if node.get("speed_curve"):
+        raise ValueError(f"节点 {node.get('node_id')} 含有非线性变速曲线(speed_curve)，不支持线性拆分，请先清除变速曲线")
     st = float(node["start_sec"])
     dur = float(node["duration_sec"])
     et = st + dur
@@ -220,7 +232,9 @@ def _split_node_at(node: dict[str, Any], split_at_sec: float) -> tuple[dict[str,
 
     left = copy.deepcopy(node)
     left["duration_sec"] = left_dur
-    left.pop("duration_frames", None)
+    _clear_frame_fields(left, duration=True)
+    left["outro_animation"] = None
+    left["outro_duration_sec"] = None
     if left.get("keyframes"):
         left["keyframes"] = _trim_keyframes(left["keyframes"], 0.0, left_dur)
     if left.get("volume_keyframes"):
@@ -231,18 +245,21 @@ def _split_node_at(node: dict[str, Any], split_at_sec: float) -> tuple[dict[str,
     right["node_id"] = engine._next_node_id(prefix)
     right["start_sec"] = round(split_at_sec, 9)
     right["duration_sec"] = right_dur
-    right.pop("start_frame", None)
-    right.pop("duration_frames", None)
+    _clear_frame_fields(right, start=True, duration=True)
+    right["intro_animation"] = None
+    right["intro_duration_sec"] = None
+    right["transition_name"] = None
     if node["track_type"] in ("video", "audio") and node.get("media_type") != "image":
         spd = float(node.get("speed", 1.0))
         right["source_start_sec"] = round(float(node.get("source_start_sec", 0.0)) + left_dur * spd, 9)
-        right.pop("source_start_frame", None)
-        right.pop("source_start_us", None)
+        _clear_frame_fields(right, source=True)
     if right.get("keyframes"):
         right["keyframes"] = _trim_keyframes(right["keyframes"], left_dur, right_dur)
     if right.get("volume_keyframes"):
         right["volume_keyframes"] = _trim_keyframes(right["volume_keyframes"], left_dur, right_dur)
 
+    engine.validate_visual(left)
+    engine.validate_visual(right)
     return left, right
 
 
@@ -307,7 +324,7 @@ def ripple_edit_timeline(
             s_cut, e_cut = float(start_sec), float(end_sec)
             if not (math.isfinite(s_cut) and math.isfinite(e_cut)) or s_cut < 0 or e_cut <= s_cut:
                 raise ValueError("ripple_delete 区间无效，要求 0 <= start_sec < end_sec")
-            cut_len = round(e_cut - s_cut, 4)
+            cut_len = round(e_cut - s_cut, 9)
             new_nodes: list[dict[str, Any]] = []
             deleted_ids: list[str] = []
             trimmed_ids: list[str] = []
@@ -326,7 +343,7 @@ def ripple_edit_timeline(
                 elif nst >= e_cut - 1e-4:
                     _ensure_unlocked(n, "ripple_delete")
                     n["start_sec"] = round(max(0.0, nst - cut_len), 9)
-                    n.pop("start_frame", None)
+                    _clear_frame_fields(n, start=True)
                     shifted_count += 1
                     new_nodes.append(n)
                 elif nst >= s_cut - 1e-4 and net <= e_cut + 1e-4:
@@ -334,10 +351,15 @@ def ripple_edit_timeline(
                     deleted_ids.append(n["node_id"])
                 elif nst < s_cut and net > e_cut:
                     _ensure_unlocked(n, "ripple_delete")
+                    if n.get("speed_curve"):
+                        raise ValueError(f"节点 {n.get('node_id')} 含有非线性变速曲线(speed_curve)，不支持横跨波纹删除")
                     # 横跨删除区间：拆为左右两段并把右段左移无缝拼接
                     left = copy.deepcopy(n)
-                    left_dur = round(s_cut - nst, 4)
+                    left_dur = round(s_cut - nst, 9)
                     left["duration_sec"] = left_dur
+                    _clear_frame_fields(left, duration=True)
+                    left["outro_animation"] = None
+                    left["outro_duration_sec"] = None
                     if left.get("keyframes"):
                         left["keyframes"] = _trim_keyframes(left["keyframes"], 0.0, left_dur)
                     if left.get("volume_keyframes"):
@@ -346,46 +368,63 @@ def ripple_edit_timeline(
                     right = copy.deepcopy(n)
                     prefix = {"video": "vid", "audio": "aud", "text": "txt"}.get(n["track_type"], "nod")
                     right["node_id"] = engine._next_node_id(prefix)
-                    right_dur = round(net - e_cut, 4)
-                    right["start_sec"] = round(s_cut, 4)
+                    right_dur = round(net - e_cut, 9)
+                    right["start_sec"] = round(s_cut, 9)
                     right["duration_sec"] = right_dur
+                    _clear_frame_fields(right, start=True, duration=True)
+                    right["intro_animation"] = None
+                    right["intro_duration_sec"] = None
                     if n["track_type"] in ("video", "audio") and n.get("media_type") != "image":
                         spd = float(n.get("speed", 1.0))
-                        right["source_start_sec"] = round(float(n.get("source_start_sec", 0.0)) + (e_cut - nst) * spd, 4)
+                        right["source_start_sec"] = round(float(n.get("source_start_sec", 0.0)) + (e_cut - nst) * spd, 9)
+                        _clear_frame_fields(right, source=True)
                     if right.get("keyframes"):
                         right["keyframes"] = _trim_keyframes(right["keyframes"], e_cut - nst, right_dur)
                     if right.get("volume_keyframes"):
                         right["volume_keyframes"] = _trim_keyframes(right["volume_keyframes"], e_cut - nst, right_dur)
 
+                    engine.validate_visual(left)
+                    engine.validate_visual(right)
                     new_nodes.extend([left, right])
                     trimmed_ids.append(n["node_id"])
                     split_created.append(right["node_id"])
                 elif nst < s_cut < net <= e_cut + 1e-4:
-                    new_dur = round(s_cut - nst, 4)
+                    _ensure_unlocked(n, "ripple_delete")
+                    if n.get("speed_curve"):
+                        raise ValueError(f"节点 {n.get('node_id')} 含有非线性变速曲线(speed_curve)，不支持波纹截断")
+                    new_dur = round(s_cut - nst, 9)
                     if new_dur >= 0.02:
                         n["duration_sec"] = new_dur
+                        _clear_frame_fields(n, duration=True)
                         if n.get("keyframes"):
                             n["keyframes"] = _trim_keyframes(n["keyframes"], 0.0, new_dur)
                         if n.get("volume_keyframes"):
                             n["volume_keyframes"] = _trim_keyframes(n["volume_keyframes"], 0.0, new_dur)
+                        engine.validate_visual(n)
                         new_nodes.append(n)
                         trimmed_ids.append(n["node_id"])
                     else:
                         deleted_ids.append(n["node_id"])
                 else:
                     # s_cut <= nst < e_cut < net
-                    trim_head = round(e_cut - nst, 4)
-                    new_dur = round(net - e_cut, 4)
+                    _ensure_unlocked(n, "ripple_delete")
+                    if n.get("speed_curve"):
+                        raise ValueError(f"节点 {n.get('node_id')} 含有非线性变速曲线(speed_curve)，不支持波纹截断")
+                    trim_head = round(e_cut - nst, 9)
+                    new_dur = round(net - e_cut, 9)
                     if new_dur >= 0.02:
-                        n["start_sec"] = round(s_cut, 4)
+                        n["start_sec"] = round(s_cut, 9)
                         n["duration_sec"] = new_dur
+                        _clear_frame_fields(n, start=True, duration=True)
                         if n["track_type"] in ("video", "audio") and n.get("media_type") != "image":
                             spd = float(n.get("speed", 1.0))
-                            n["source_start_sec"] = round(float(n.get("source_start_sec", 0.0)) + trim_head * spd, 4)
+                            n["source_start_sec"] = round(float(n.get("source_start_sec", 0.0)) + trim_head * spd, 9)
+                            _clear_frame_fields(n, source=True)
                         if n.get("keyframes"):
                             n["keyframes"] = _trim_keyframes(n["keyframes"], trim_head, new_dur)
                         if n.get("volume_keyframes"):
                             n["volume_keyframes"] = _trim_keyframes(n["volume_keyframes"], trim_head, new_dur)
+                        engine.validate_visual(n)
                         new_nodes.append(n)
                         trimmed_ids.append(n["node_id"])
                     else:
@@ -426,7 +465,8 @@ def ripple_edit_timeline(
                     new_nodes.append(n)
                 elif split_straddling and nst + 0.02 < at_t < net - 0.02:
                     left, right = _split_node_at(n, at_t)
-                    right["start_sec"] = round(at_t + gap, 4)
+                    right["start_sec"] = round(at_t + gap, 9)
+                    _clear_frame_fields(right, start=True)
                     split_created.append(right["node_id"])
                     shifted_count += 1
                     new_nodes.extend([left, right])
@@ -467,7 +507,7 @@ def ripple_edit_timeline(
                     end_before_sec=end_sec,
                 ):
                     continue
-                norm = engine.normalize_patch(n, patch)
+                norm = engine.normalize_patch(n, patch, project)
                 n.update(norm)
                 matched_ids.append(n["node_id"])
             if not matched_ids:

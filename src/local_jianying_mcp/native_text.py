@@ -1,6 +1,6 @@
 """Only edit a verified plain subtitle using background typed draft operations. Never write native draft files."""
 from pathlib import Path
-import copy,json,os,time,uuid,hashlib,re
+import copy,json,os,time,uuid,hashlib,re,unicodedata
 from . import engine as e,native_bridge as nb
 
 def require(ok,msg):
@@ -23,8 +23,9 @@ def content(v):
 
 def plain(v):
     c=content(v)
-    require(len(c.get("styles",[]))==1 and not v["attributes"].get("caption_template")
-            and c.get("text")==v["text_search"]["content"],"仅支持单一样式普通字幕")
+    ts=(v.get("text_search") or {}).get("content")
+    require(len(c.get("styles",[]))==1 and not (v.get("attributes") or {}).get("caption_template")
+            and ts is not None and c.get("text")==ts,"仅支持单一样式普通字幕")
     return c["text"]
 
 from . import consistency as cc
@@ -96,8 +97,12 @@ def plan(project,base,data):
         current=plain(item)
         new=node["text"]
         require(current in (before["text"],new),"同一字幕已被手改，禁止覆盖")
-        require(not current.startswith("-") and not new.startswith("-") and current.strip() and new.strip() and all(0x20<=ord(c)<=0xffff for c in current+new)
-                and len(new)<=500,"需要非空、单行普通文字")
+        def _valid_single_line(s):
+            return bool(s and s.strip()) and not s.startswith("-") and all(
+                c not in "\r\n\t\x0b\x0c\x85\u2028\u2029" and unicodedata.category(c) not in ("Cc","Zl","Zp")
+                for c in s
+            )
+        require(_valid_single_line(current) and _valid_single_line(new) and len(new)<=500,"需要非空、单行普通文字")
         require(sum(v.get("text_search",{}).get("content")==current for v in data)==1,"存在重复字幕，不能唯一定位")
         require(not any(v["attributes"].get("lock") for v in data if v["type"]=="track" and sid in v["attributes"]["segments"]),"字幕轨已锁定")
         pending.append(dict(node_id=nid,segment_id=sid,before=current,after=new))
@@ -138,14 +143,19 @@ def offline(path,tid):
         import win32gui
         windows=[]
         def inspect(hwnd,_):
-            if win32gui.GetWindowText(hwnd)=="剪映专业版":windows.append(hwnd)
+            title=win32gui.GetWindowText(hwnd) or ""
+            if title=="剪映专业版" or "剪映专业版" in title:windows.append(hwnd)
         win32gui.EnumWindows(inspect,None)
         require(not windows,"无法确认剪映活动工程，请先退出剪映")
     lock=path/".locked"
     if lock.exists():
         import win32file
-        handle=win32file.CreateFile(str(lock),0x80000000,0,None,3,0,None)
-        handle.Close()
+        try:
+            handle=win32file.CreateFile(str(lock),0x80000000,0,None,3,0,None)
+            try:pass
+            finally:handle.Close()
+        except Exception as exc:
+            if getattr(exc,"winerror",None)!=2:raise
 
 def write(path,sid,text):
     require(re.fullmatch(r"[A-Fa-f0-9-]{32,36}",sid) and not text.startswith("-"),"无效片段ID或字幕参数")
@@ -199,12 +209,15 @@ def commit(project_id,pv,confirmed,pull=False):
         journal.write_text(json.dumps(dict(change=ch,before=base,before_project=proj,draft_path=str(path)),ensure_ascii=False),"utf8")
         tmp=bf.with_suffix("."+uuid.uuid4().hex+".tmp")
         wrote=bool(ch and ch["before"]!=ch["after"])
+        write_attempted=False
         marker=cc.start(project_id,mode,path,journal)
         project_tmp=pf.with_suffix("."+uuid.uuid4().hex+".tmp")
         project_raw=json.dumps(projected,ensure_ascii=False,allow_nan=False).encode("utf8") if projected!=proj else saved
         try:
             require(fingerprint(path)==pv["expected_draft_hash"] and pf.read_bytes()==saved and bf.read_bytes()==previous,"发布前变化")
-            if wrote:write(path,sid,ch["after"])
+            if wrote:
+                write_attempted=True
+                write(path,sid,ch["after"])
             for _ in range(4):
                 time.sleep(.45)
                 sha=fingerprint(path)
@@ -215,7 +228,12 @@ def commit(project_id,pv,confirmed,pull=False):
             else:require(after==data and sha==pv["expected_draft_hash"],"回填期间原草稿变化")
             offline(path,tid)
             require(pf.read_bytes()==saved and bf.read_bytes()==previous and fingerprint(path)==sha,"提交期间工程变化")
-            require(plan(proj,base,after)["source_stamps"]==current["source_stamps"],"提交期间素材变化")
+            after_paths={}
+            for item in after:
+                if item.get("type") in ("video","audio") and item.get("id") in current["source_stamps"]:
+                    src=(item.get("attributes") or {}).get("source")
+                    if src:after_paths[item["id"]]=dict(track_type=item["type"],file_path=src)
+            require(cc.sources(after_paths)==current["source_stamps"],"提交期间素材变化")
             updated=dict(copy.deepcopy(base),source_stamps=current["source_stamps"],project_revision=e.revision(projected),baseline_project_nodes=projected["nodes"],native_timeline_id=tid,
                          native_digest=e.digest(after),draft_content_hash=sha,synced_at=e._now_iso())
             updated["baseline_segments"]=segments
@@ -229,18 +247,23 @@ def commit(project_id,pv,confirmed,pull=False):
             tmp.replace(bf)
             require(json.loads(bf.read_bytes())==updated and pf.read_bytes()==project_raw and fingerprint(path)==sha,"原生提交回读异常")
             marker.unlink()
-        except Exception as ex:
+        except BaseException as ex:
             rollback="未修改或未确认；请核对"
-            if 'published' in locals() and (not bf.exists() or bf.read_bytes()==published):
-                tmp.write_bytes(previous)
-                tmp.replace(bf)
-                require(bf.read_bytes()==previous,"基线恢复失败")
-            if pf.read_bytes()!=saved:
-                require(pf.read_bytes()==project_raw,"存在其他工程变更，保留中断记录")
-                project_tmp.write_bytes(saved)
-                project_tmp.replace(pf)
-                require(pf.read_bytes()==saved,"工程回退失败")
-            if wrote:
+            rollback_errs=[]
+            try:
+                if 'published' in locals() and (not bf.exists() or bf.read_bytes()==published):
+                    tmp.write_bytes(previous)
+                    tmp.replace(bf)
+                    require(bf.read_bytes()==previous,"基线恢复失败")
+            except Exception as rexc:rollback_errs.append(str(rexc))
+            try:
+                if pf.read_bytes()!=saved:
+                    require(pf.read_bytes()==project_raw,"存在其他工程变更，保留中断记录")
+                    project_tmp.write_bytes(saved)
+                    project_tmp.replace(pf)
+                    require(pf.read_bytes()==saved,"工程回退失败")
+            except Exception as rexc:rollback_errs.append(str(rexc))
+            if write_attempted:
                 try:
                     undo_sha=fingerprint(path)
                     latest=read(path)
@@ -254,7 +277,9 @@ def commit(project_id,pv,confirmed,pull=False):
                         restored=read(path)
                         if normalized(restored,sid)==normalized(data,sid) and plain(target(restored,sid))==ch["before"]:rollback="已回退并复核"
                 except Exception:pass
-            if bf.read_bytes()==previous and pf.read_bytes()==saved and (not wrote or rollback in ("已回退并复核","原稿未变")):
+            else:
+                rollback="原稿未变"
+            if not rollback_errs and bf.read_bytes()==previous and pf.read_bytes()==saved and (not write_attempted or rollback in ("已回退并复核","原稿未变")):
                 marker.unlink(missing_ok=True)
             raise RuntimeError(f"{ex}；{rollback}；记录 {journal.name}") from ex
         finally:

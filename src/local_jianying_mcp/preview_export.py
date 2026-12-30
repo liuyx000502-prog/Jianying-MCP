@@ -197,16 +197,21 @@ def preview_timeline_clip(
     if before_mp4 is not None:
         # 左右并排对照：左=修改前(BEFORE)，右=当前(AFTER)
         b_meta = engine.inspect_media(str(before_mp4))
+        b_dur = float(b_meta.get("duration_sec") or 0.0)
+        if b_dur <= s_sec + 0.02:
+            raise ValueError(f"修改前参考视频时长({b_dur:.3f}s)短于预览起点({s_sec:.3f}s)，无法并排对照")
+        out_fps = float(cur_meta.get("fps") or project.get("fps") or 30.0)
         w = int(cur_meta["width"] or 640)
         h = int(cur_meta["height"] or 360)
         half_w = max(160, (w // 2) * 2)
         half_h = max(160, (h // 2) * 2)
+        b_pad = f",tpad=stop_mode=clone:stop_duration={max(0.0, e_sec - b_dur) / spd + 0.1:.4f}" if b_dur < e_sec else ""
         v_chain = (
-            f"[0:v]trim=start={s_sec:.6f}:end={e_sec:.6f},setpts=(PTS-STARTPTS)/{spd:.6g},"
+            f"[0:v]trim=start={s_sec:.6f}:end={min(e_sec, b_dur):.6f},setpts=(PTS-STARTPTS)/{spd:.6g},fps={out_fps:.6g}{b_pad},"
             f"scale={half_w}:{half_h}:force_original_aspect_ratio=decrease,pad={half_w}:{half_h}:(ow-iw)/2:(oh-ih)/2:black[vb];"
-            f"[1:v]trim=start={s_sec:.6f}:end={e_sec:.6f},setpts=(PTS-STARTPTS)/{spd:.6g},"
+            f"[1:v]trim=start={s_sec:.6f}:end={e_sec:.6f},setpts=(PTS-STARTPTS)/{spd:.6g},fps={out_fps:.6g},"
             f"scale={half_w}:{half_h}:force_original_aspect_ratio=decrease,pad={half_w}:{half_h}:(ow-iw)/2:(oh-ih)/2:black[va];"
-            f"[vb][va]hstack=inputs=2[vout]"
+            f"[vb][va]hstack=inputs=2:shortest=1[vout]"
         )
         cmd = [ffmpeg, "-y", "-nostdin", "-i", str(before_mp4), "-i", str(cur_mp4)]
         if has_audio:
@@ -227,7 +232,10 @@ def preview_timeline_clip(
         cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20", str(final_mp4)])
         mode = "cut_window_preview" if cut_at_sec is not None else "range_preview"
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+        creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+    )
     if proc.returncode != 0 or not final_mp4.is_file():
         raise RuntimeError(f"动态预览生成失败: {proc.stderr[-600:]}")
 

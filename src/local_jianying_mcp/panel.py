@@ -39,7 +39,17 @@ async def _lines(im,scale):
     return out
 
 def lines(im,scale=2.5):
-    try:return asyncio.run(_lines(im,scale))
+    try:
+        try:
+            asyncio.get_running_loop()
+            running=True
+        except RuntimeError:
+            running=False
+        if running:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(asyncio.run,_lines(im,scale)).result()
+        return asyncio.run(_lines(im,scale))
     except (ImportError,RuntimeError,OSError,AttributeError) as e:
         raise ValueError("无法启动 Windows 中文 OCR，请用客户端手动加载") from e
 
@@ -126,19 +136,36 @@ def detect(panel,cat,name,cover=None):
     if best[0]>74:return best[1:]
     raise ValueError("目标卡片未检测到下载箭头，不点击")
 
+def _user32():
+    u=ctypes.windll.user32
+    if hasattr(ctypes,"POINTER") and hasattr(u,"GetClientRect"):
+        u.GetForegroundWindow.argtypes=[]
+        u.GetForegroundWindow.restype=wintypes.HWND
+        u.GetClientRect.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.RECT)]
+        u.GetClientRect.restype=wintypes.BOOL
+        u.ClientToScreen.argtypes=[wintypes.HWND,ctypes.POINTER(wintypes.POINT)]
+        u.ClientToScreen.restype=wintypes.BOOL
+        u.IsIconic.argtypes=[wintypes.HWND]
+        u.IsIconic.restype=wintypes.BOOL
+        u.WindowFromPoint.argtypes=[wintypes.POINT]
+        u.WindowFromPoint.restype=wintypes.HWND
+        u.PostMessageW.argtypes=[wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM]
+        u.PostMessageW.restype=wintypes.BOOL
+    return u
+
 def _capture(readonly=False):
     if os.name!="nt":raise ValueError("仅支持 Windows")
     foreground,windows=resources._list_visible_windows()
     candidates=[w for w in windows if w["hwnd"]==foreground and
-        w.get("process_name","").lower()=="jianyingpro.exe" and (w["class_name"].startswith("MainWindow_QML") or (readonly and w["class_name"]=="Qt622QWindowIcon" and w.get("title")=="剪映专业版"))]
+        w.get("process_name","").lower()=="jianyingpro.exe" and (w["class_name"].startswith("MainWindow_QML") or (readonly and re.fullmatch(r"Qt\d+QWindowIcon",w["class_name"]) and w.get("title")=="剪映专业版"))]
     if not candidates:raise ValueError("剪映编辑器不在前台，停止操作")
-    u=ctypes.windll.user32
+    u=_user32()
     rect=wintypes.RECT();pt=wintypes.POINT(0,0)
     if not u.GetClientRect(foreground,ctypes.byref(rect)) or not u.ClientToScreen(foreground,ctypes.byref(pt)):
         raise ValueError("无法读取窗口位置")
     if rect.right<1050 or rect.bottom<560 or u.IsIconic(foreground):raise ValueError("剪映窗口太小或已最小化")
     im=ImageGrab.grab((pt.x,pt.y,pt.x+rect.right,pt.y+rect.bottom),all_screens=True)
-    if u.GetForegroundWindow()!=foreground:raise ValueError("窗口已切换")
+    if int(u.GetForegroundWindow() or 0)!=foreground:raise ValueError("窗口已切换")
     return foreground,im,(pt.x,pt.y)
 
 def _area(im,cat):
@@ -217,17 +244,21 @@ def try_download(token,execute=False,wait_seconds=8):
         raise ValueError("窗口或卡片位置发生变化")
     for box in ((0,0,final.width,75),(x-60,y-60,x+28,y+42)):
         if again.crop(box).tobytes()!=final.crop(box).tobytes():raise ValueError("页面有变化，不操作")
-    u=ctypes.windll.user32
+    u=_user32()
     pt=wintypes.POINT(origin[0]+x,origin[1]+y)
-    if u.WindowFromPoint(pt)!=hwnd or u.GetForegroundWindow()!=hwnd:raise ValueError("前台或遮挡检查失败")
-    loc=(y<<16)|x
+    if int(u.WindowFromPoint(pt) or 0)!=hwnd or int(u.GetForegroundWindow() or 0)!=hwnd:raise ValueError("前台或遮挡检查失败")
+    loc=((int(y)&0xFFFF)<<16)|(int(x)&0xFFFF)
     receipt=client_assets.engine.BASE_DIR/"probes"/token/"download.attempt"
     try:
         with receipt.open("x") as fp:fp.write(str(time.time()))
     except FileExistsError:
         raise ValueError("本试样已有一次自动尝试，请先复查，不重复触发")
-    if u.GetForegroundWindow()!=hwnd or u.WindowFromPoint(pt)!=hwnd:raise ValueError("窗口已切换")
-    if not u.PostMessageW(hwnd,0x201,1,loc):raise ValueError("客户端没有接收操作")
+    if int(u.GetForegroundWindow() or 0)!=hwnd or int(u.WindowFromPoint(pt) or 0)!=hwnd:
+        receipt.unlink(missing_ok=True)
+        raise ValueError("窗口已切换")
+    if not u.PostMessageW(hwnd,0x201,1,loc):
+        receipt.unlink(missing_ok=True)
+        raise ValueError("客户端没有接收操作")
     if not u.PostMessageW(hwnd,0x202,0,loc):raise ValueError("窗口状态发生变化，请检查试样，勿重复操作")
     result=client_assets.watch(cat,rid,entry["eid"],min(30,max(1,wait_seconds)))
     catalog.clear_cache()
@@ -240,5 +271,5 @@ def discover_visible(category):
     hwnd, im, _ = _capture(True)
     area, _, _ = _area(im, category)
     labels = lines(area)
-    if ctypes.windll.user32.GetForegroundWindow() != hwnd: raise ValueError("窗口已切换")
+    if int(_user32().GetForegroundWindow() or 0) != hwnd: raise ValueError("窗口已切换")
     return dict(status="visible_panel_only", requested_category=category, selected_category_verified=False, auto_click_performed=False, visible_labels=[t for t,x,y,h in labels if y > area.height*.2 and 1 < len(t) <= 30], hint="仅识别当前可见文字，可能误读；分类、身份、权限和下载状态均未验证，不代表全库。")

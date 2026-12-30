@@ -59,14 +59,34 @@ def _list_visible_windows() -> tuple[int, list[dict[str, Any]]]:
     if os.name != "nt":
         return 0, []
     try:
+        from ctypes import wintypes
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         fg_hwnd = int(user32.GetForegroundWindow() or 0)
         windows: list[dict[str, Any]] = []
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
         def _proc_name(hwnd: int) -> str:
-            pid = ctypes.c_ulong(0)
+            pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             if not pid.value:
                 return ""
@@ -75,7 +95,7 @@ def _list_visible_windows() -> tuple[int, list[dict[str, Any]]]:
                 return ""
             try:
                 buf = ctypes.create_unicode_buffer(520)
-                sz = ctypes.c_ulong(520)
+                sz = wintypes.DWORD(520)
                 if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
                     return Path(buf.value).name
                 return ""
@@ -199,9 +219,18 @@ def _lookup_node_resource(category: str, value: Any, rows: list[dict[str, Any]])
 
     if name_q and name_q.startswith("jy34:"):
         from . import online,dynamic
-        _,slot,rid=name_q.split(":")
-        if slot!=category:raise ValueError("资源字段分类不匹配")
-        d=dynamic.get(online.kind(slot),rid)
+        parts=name_q.split(":")
+        if len(parts)!=3 or parts[1]!=category:
+            return dict(found=False,ambiguous=False,name=name_q,resource_id="",effect_id="",
+                source="selected",resource_status="invalid_dynamic_ref",compilable=False,downloaded=False,
+                client_verified=False,is_vip=None,cache_reason="动态资源引用格式无效或分类不匹配")
+        _,slot,rid=parts
+        try:
+            d=dynamic.get(online.kind(slot),rid)
+        except (ValueError,OSError) as exc:
+            return dict(found=False,ambiguous=False,name=name_q,resource_id=rid,effect_id="",
+                source="selected",resource_status="missing_selected_package",compilable=False,downloaded=False,
+                client_verified=False,is_vip=None,cache_reason=str(exc))
         return dict(found=True,ambiguous=False,name=d["title"],resource_id=rid,effect_id=d["effect_id"],
             source="selected",resource_status="valid_payload",compilable=True,downloaded=True,client_verified=False,
             is_vip=d["is_vip"],cache_reason="正常取得单项包，未确认呈现")
@@ -298,7 +327,7 @@ def _lookup_node_resource(category: str, value: Any, rows: list[dict[str, Any]])
 
 def _iter_node_resource_refs(node: dict[str, Any]):
     ttype = node.get("track_type")
-    if ttype=="sticker":yield "resource_id","sticker",{"resource_id":node["resource_id"]}
+    if ttype=="sticker" and node.get("resource_id"):yield "resource_id","sticker",{"resource_id":node["resource_id"]}
     if ttype == "video":
         mapping = [
             ("transition_name", "transition"),
@@ -315,6 +344,9 @@ def _iter_node_resource_refs(node: dict[str, Any]):
         if isinstance(mask, dict) and mask.get("type"):
             yield "mask.type", "mask", mask["type"]
         for idx, eff in enumerate(node.get("effects") or []):
+            if isinstance(eff, str) and eff.strip():
+                yield f"effects[{idx}]", "scene_effect", eff.strip()
+                continue
             if not isinstance(eff, dict) or not eff.get("name"):
                 continue
             eff_kind = eff.get("kind") or eff.get("type") or "scene"
@@ -442,7 +474,15 @@ def _make_probe_video(dest: Path, width: int = 360, height: int = 640, duration_
         "yuv420p",
         str(dest),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     if proc.returncode != 0 or not dest.is_file():
         raise RuntimeError(f"生成试样视频失败: {proc.stderr.strip()}")
     return dest
@@ -743,8 +783,8 @@ def verify_resource_download(
         probe_draft_state=dict(probe_draft_name=probe_draft_name,exists=dc.is_file(),
                                isolated_from_formal_projects=True,application_confirmed=False)
         if dc.is_file():
-            with dc.open("rb") as fp:head=fp.read(8).lstrip()
-            probe_draft_state["draft_format"]="plain_json" if head.startswith(b"{") else "non_plain"
+            from .sync_guard import _is_plain_json_draft
+            probe_draft_state["draft_format"]="plain_json" if _is_plain_json_draft(dc.parent) else "non_plain"
         else:
             stop_action=True
             issue_policy_msg="试样草稿已不存在"

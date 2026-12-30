@@ -453,8 +453,12 @@ def index(epoch: int, root_key: str = "") -> tuple[list[dict[str, Any]], str]:
     paths = list(ressdk_dir.glob("*/rp.db")) if ressdk_dir.is_dir() else []
 
     def recent(p: Path) -> float:
-        wal = p.parent / "rp.db-wal"
-        return max(p.stat().st_mtime, wal.stat().st_mtime if wal.exists() else 0)
+        try:
+            wal = p.parent / "rp.db-wal"
+            w_mt = wal.stat().st_mtime if wal.exists() else 0.0
+            return max(p.stat().st_mtime, w_mt)
+        except OSError:
+            return 0.0
 
     for path in sorted(paths, key=recent, reverse=True)[:1]:
         try:
@@ -589,7 +593,7 @@ def index(epoch: int, root_key: str = "") -> tuple[list[dict[str, Any]], str]:
     from .online import ALIASES,selected
     from .engine import BASE_DIR
     chosen=BASE_DIR/"selected"
-    ids={(p.parent.parent.name,p.parent.name) for p in chosen.glob("*/*/package.ref")} if chosen.is_dir() else set()
+    ids={(p.parent.parent.name,p.parent.name) for name in ("package.ref","cache.ref") for p in chosen.glob(f"*/*/{name}")} if chosen.is_dir() else set()
     for row in rows.values():
         k=ALIASES.get(row["category"],row["category"])
         if not row.get("expired") and (k,row["resource_id"]) in ids and selected(k,row["resource_id"]):
@@ -630,16 +634,20 @@ def lookup(
             continue
         matches.append(r)
 
-    if not matches and resource_id and category!="all":
+    if not matches and resource_id:
         from . import online,dynamic
-        t=online.ALIASES.get(category,category)
-        if t in online.KINDS and online.selected(t,str(resource_id)):
-            try:d=dynamic.get(t,str(resource_id))
-            except ValueError:d=None
-            if d and category in d["slots"] and (not effect_id or str(effect_id)==d["effect_id"]) and (not name or name==d["title"]):
-                matches.append(dict(source="selected",category=category,name=d["title"],resource_id=str(resource_id),
-                    effect_id=d["effect_id"],downloaded=True,resource_status="valid_payload",native=True,
-                    cache_reason="独立按需包，仍须复核权益及实际呈现",is_vip=d["is_vip"],compilable=True,client_verified=False))
+        cand_cats = list(online.KINDS) if category == "all" else [category]
+        for cand_cat in cand_cats:
+            t=online.ALIASES.get(cand_cat,cand_cat)
+            if t in online.KINDS and online.selected(t,str(resource_id)):
+                try:d=dynamic.get(t,str(resource_id))
+                except ValueError:d=None
+                if d and (category=="all" or cand_cat in d["slots"]) and (not effect_id or str(effect_id)==d["effect_id"]) and (not name or name==d["title"]):
+                    use_cat = d["slots"][0] if (category=="all" and d.get("slots")) else cand_cat
+                    matches.append(dict(source="selected",category=use_cat,name=d["title"],resource_id=str(resource_id),
+                        effect_id=d["effect_id"],downloaded=True,resource_status="valid_payload",native=True,
+                        cache_reason="独立按需包，仍须复核权益及实际呈现",is_vip=d["is_vip"],compilable=True,client_verified=False))
+                    break
     if not matches and not name and bool(resource_id)!=bool(effect_id):
         # A folder by itself cannot identify which panel an asset belongs to.
         from .client_assets import disk_only

@@ -27,32 +27,40 @@ def _extract_frame_rgb(video_path: str, frame_idx: int, fps_frac, w: int = 320, 
     if not ffmpeg:
         return None
     t_sec = max(0.0, float(frame_idx) / float(fps_frac))
-    proc = subprocess.run(
-        [
-            ffmpeg, "-nostdin", "-v", "error",
-            "-i", video_path,
-            "-vf", f"select=eq(n\\,{max(0, int(frame_idx))}),scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
-            "-fps_mode", "passthrough", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
-        ],
-        capture_output=True,
-        timeout=30,
-        creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-    )
-    if proc.returncode == 0 and proc.stdout:
-        return Image.open(BytesIO(proc.stdout)).convert("RGB")
-    # fallback by timestamp if select fails on high frame
-    proc2 = subprocess.run(
-        [
-            ffmpeg, "-nostdin", "-v", "error", "-ss", f"{t_sec:.4f}", "-i", video_path,
-            "-frames:v", "1", "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
-            "-f", "image2pipe", "-vcodec", "png", "-",
-        ],
-        capture_output=True,
-        timeout=20,
-        creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-    )
-    if proc2.returncode == 0 and proc2.stdout:
-        return Image.open(BytesIO(proc2.stdout)).convert("RGB")
+    pre_seek = max(0.0, t_sec - 1.5)
+    try:
+        if pre_seek <= 0.0:
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-v", "error",
+                    "-i", video_path,
+                    "-vf", f"select=eq(n\\,{max(0, int(frame_idx))}),scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
+                    "-fps_mode", "passthrough", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
+                ],
+                capture_output=True,
+                timeout=20,
+                creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return Image.open(BytesIO(proc.stdout)).convert("RGB")
+    except subprocess.TimeoutExpired:
+        pass
+    # fast timestamp seek (or fallback if select fails/times out on high frame)
+    try:
+        proc2 = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-v", "error", "-ss", f"{t_sec:.4f}", "-i", video_path,
+                "-frames:v", "1", "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
+                "-f", "image2pipe", "-vcodec", "png", "-",
+            ],
+            capture_output=True,
+            timeout=20,
+            creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+        )
+        if proc2.returncode == 0 and proc2.stdout:
+            return Image.open(BytesIO(proc2.stdout)).convert("RGB")
+    except subprocess.TimeoutExpired:
+        pass
     return None
 
 

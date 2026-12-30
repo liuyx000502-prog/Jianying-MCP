@@ -155,6 +155,10 @@ def smart_duck_audio(
         kfs.append({"time_offset_sec": rel_e, "volume": float(duck_volume)})
         if post_e < bgm_dur:
             kfs.append({"time_offset_sec": post_e, "volume": float(normal_volume)})
+        elif rel_e < bgm_dur and float(release_sec) > 0:
+            frac = min(1.0, max(0.0, (bgm_dur - rel_e) / float(release_sec)))
+            end_v = float(duck_volume) + (float(normal_volume) - float(duck_volume)) * frac
+            kfs.append({"time_offset_sec": round(bgm_dur, 4), "volume": round(end_v, 4)})
 
     dedup: dict[float, float] = {}
     for item in sorted(kfs, key=lambda x: x["time_offset_sec"]):
@@ -213,9 +217,13 @@ def apply_jl_cut(
         node["source_start_sec"] = round(src_st - actual * spd, 9)
         node["duration_sec"] = round(dur + actual, 9)
         node["fade_in_sec"] = max(float(node.get("fade_in_sec", 0.0)), float(fade_sec))
+        if node.get("volume_keyframes"):
+            for vkf in node["volume_keyframes"]:
+                vkf["time_offset_sec"] = round(float(vkf["time_offset_sec"]) + actual, 6)
         node.pop("start_frame", None)
         node.pop("duration_frames", None)
         node.pop("source_start_frame", None)
+        node.pop("source_start_us", None)
     else:
         # L-cut：音频结尾向后延长 delta（起点不变）
         cur_src_end = src_st + dur * spd
@@ -235,9 +243,9 @@ def apply_jl_cut(
         "applied_sec": round(actual, 4),
         "new_start_sec": node["start_sec"],
         "new_duration_sec": node["duration_sec"],
-        "new_source_start_sec": node["source_start_sec"],
-        "fade_in_sec": node["fade_in_sec"],
-        "fade_out_sec": node["fade_out_sec"],
+        "new_source_start_sec": node.get("source_start_sec", 0.0),
+        "fade_in_sec": node.get("fade_in_sec", 0.0),
+        "fade_out_sec": node.get("fade_out_sec", 0.0),
         "revision": engine.revision(project),
     }
 
@@ -249,15 +257,18 @@ def _tail_rms_db(file_path: str, src_start: float, src_dur: float, tail_window_s
         return None
     win = min(float(tail_window_sec), src_dur)
     t0 = max(0.0, src_start + src_dur - win)
-    proc = subprocess.run(
-        [
-            ffmpeg, "-nostdin", "-v", "info", "-i", file_path,
-            "-af", f"atrim=start={t0:.6f}:duration={win:.6f},volumedetect",
-            "-f", "null", "-",
-        ],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
-        creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-v", "info", "-ss", f"{t0:.6f}", "-t", f"{win:.6f}", "-i", file_path,
+                "-vn", "-af", "volumedetect",
+                "-f", "null", "-",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+            creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", proc.stderr or "")
     return float(m.group(1)) if m else None
 
@@ -308,10 +319,10 @@ def inspect_audio_mix(
                 "message": "人声/对白轨上出现疑似背景音乐素材，请核对轨道角色",
             })
 
-        # 尾字截断风险检查（对人声/对白轨检查最后 80ms 能量；若高电平骤断且无淡出，报警）
-        tail_db = _tail_rms_db(fp, src_st, dur * spd, tail_window_sec=0.08)
+        # 尾字截断风险检查（仅对人声/对白/普通音轨检查最后 80ms 能量；跳过长 BGM/环境声）
+        tail_db = _tail_rms_db(fp, src_st, dur * spd, tail_window_sec=0.08) if base_track in ("audio_voice", "audio_dialogue", "audio_main") else None
         trunc_risk = False
-        if base_track in ("audio_voice", "audio_dialogue", "audio_main") and tail_db is not None and tail_db > -28.0 and fo < 0.03:
+        if tail_db is not None and tail_db > -28.0 and fo < 0.03:
             trunc_risk = True
             issues.append({
                 "type": "possible_tail_word_truncation",

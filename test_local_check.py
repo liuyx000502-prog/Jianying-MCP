@@ -32,7 +32,7 @@ if __name__ == "__main__":
             p_rpc.stdin.write(json.dumps(dict(jsonrpc="2.0",id=1,method="initialize",params=dict(protocolVersion="2025-06-18",capabilities={},clientInfo=dict(name="test",version="1"))))+"\n")
             p_rpc.stdin.flush()
             init_msg=json.loads(p_rpc.stdout.readline())
-            assert init_msg["id"]==1 and init_msg["result"]["serverInfo"]["version"]=="3.5.0", init_msg
+            assert init_msg["id"]==1 and init_msg["result"]["serverInfo"]["version"]=="3.7.0", init_msg
             p_rpc.stdin.write(json.dumps(dict(jsonrpc="2.0",method="notifications/initialized"))+"\n")
             p_rpc.stdin.write(json.dumps(dict(jsonrpc="2.0",id=2,method="tools/list",params={}))+"\n")
             p_rpc.stdin.flush()

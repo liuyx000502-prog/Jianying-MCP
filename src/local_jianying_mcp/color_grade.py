@@ -103,12 +103,19 @@ def analyze_shot_color(project_id: str, protect_contrast_threshold: float = 38.0
     if not clips:
         raise ValueError("主画面轨没有视频/图片片段")
 
+    def _load_rgb_capped(path: str) -> Image.Image:
+        with Image.open(path) as src_im:
+            im_c = src_im.convert("RGB")
+            if im_c.width > 320 or im_c.height > 180:
+                im_c.thumbnail((320, 180), Image.Resampling.BILINEAR)
+            return im_c
+
     shots: list[dict[str, Any]] = []
     for c in clips:
         src_st = float(c.get("source_start_sec", 0.0))
         dur = float(c["duration_sec"]) * float(c.get("speed", 1.0))
         mid_t = 0.0 if c.get("media_type") == "image" else (src_st + dur * 0.5)
-        im = Image.open(c["file_path"]).convert("RGB") if c.get("media_type") == "image" else _extract_frame(c["file_path"], mid_t)
+        im = _load_rgb_capped(c["file_path"]) if c.get("media_type") == "image" else _extract_frame(c["file_path"], mid_t)
         stats = measure_image_color(im)
         shots.append({
             "node_id": c["node_id"],
@@ -185,8 +192,15 @@ def preview_color_match(
     def _mid_t(n):
         return 0.0 if n.get("media_type") == "image" else float(n.get("source_start_sec", 0.0)) + float(n["duration_sec"]) * float(n.get("speed", 1.0)) * 0.5
 
-    ref_im = Image.open(ref["file_path"]).convert("RGB") if ref.get("media_type") == "image" else _extract_frame(ref["file_path"], _mid_t(ref))
-    tgt_im = Image.open(tgt["file_path"]).convert("RGB") if tgt.get("media_type") == "image" else _extract_frame(tgt["file_path"], _mid_t(tgt))
+    def _load_rgb_capped(path: str) -> Image.Image:
+        with Image.open(path) as src_im:
+            im_c = src_im.convert("RGB")
+            if im_c.width > 320 or im_c.height > 180:
+                im_c.thumbnail((320, 180), Image.Resampling.BILINEAR)
+            return im_c
+
+    ref_im = _load_rgb_capped(ref["file_path"]) if ref.get("media_type") == "image" else _extract_frame(ref["file_path"], _mid_t(ref))
+    tgt_im = _load_rgb_capped(tgt["file_path"]) if tgt.get("media_type") == "image" else _extract_frame(tgt["file_path"], _mid_t(tgt))
 
     ref_m = measure_image_color(ref_im)
     before_m = measure_image_color(tgt_im)
@@ -224,7 +238,7 @@ def preview_color_match(
         lp = Path(lut_path)
         if not lp.is_file():
             raise FileNotFoundError(f"LUT 文件不存在: {lut_path}")
-        lp_esc = str(lp.resolve()).replace("\\", "/").replace(":", "\\:")
+        lp_esc = str(lp.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         vf_parts.append(f"lut3d=file='{lp_esc}'")
         lut_applied = True
 

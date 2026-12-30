@@ -33,8 +33,8 @@ def _detect_draft_format(draft_dir: Path) -> str:
     dc = draft_dir / "draft_content.json"
     if not dc.is_file():
         return "no_draft_content"
-    head = dc.read_bytes()[:16].lstrip()
-    return "plain_json" if head.startswith(b"{") else "encrypted_by_jianying"
+    from .sync_guard import _is_plain_json_draft
+    return "plain_json" if _is_plain_json_draft(draft_dir) else "encrypted_by_jianying"
 
 
 def _extract_plain_text(raw_content: Any) -> str:
@@ -73,7 +73,7 @@ def analyze_reference_draft(
         }
 
     dc_path = draft_dir / "draft_content.json"
-    data = json.loads(dc_path.read_text(encoding="utf-8"))
+    data = json.loads(dc_path.read_text(encoding="utf-8-sig"))
     canvas = data.get("canvas_config") or {}
     materials = data.get("materials") or {}
     raw_tracks = data.get("tracks") or []
@@ -198,12 +198,12 @@ def batch_from_template(
     if not items:
         raise ValueError("items 不能为空，至少需要提供 1 条批量生成配置")
 
-    tpl_dir = _resolve_draft_dir(template_draft, drafts_dir=drafts_dir)
+    tpl_dir = _resolve_draft_dir(template_draft, drafts_dir=drafts_dir).resolve()
     fmt = _detect_draft_format(tpl_dir)
     if fmt != "plain_json":
         raise ValueError(f"模板草稿 {tpl_dir.name} 格式为 {fmt}，仅支持 plain_json 明文草稿作为模板")
 
-    tpl_json = json.loads((tpl_dir / "draft_content.json").read_text(encoding="utf-8"))
+    tpl_json = json.loads((tpl_dir / "draft_content.json").read_text(encoding="utf-8-sig"))
     if tpl_json.get("group_container") or tpl_json.get("groups") or (tpl_json.get("materials") or {}).get("drafts"):
         raise ValueError("模板草稿包含分组或复合片段，违反独立可编辑片段规范")
 
@@ -215,7 +215,7 @@ def batch_from_template(
         raw_out_name = item.get("output_draft_name") or f"{tpl_dir.name}_batch_{idx + 1:02d}"
         try:
             final_name = _next_unique_draft_name(folder_root, str(raw_out_name), allow_replace=allow_replace)
-            if final_name == tpl_dir.name:
+            if (folder_root/final_name).resolve() == tpl_dir:
                 raise ValueError("输出草稿名不能与模板母版草稿名相同")
 
             dest = folder_root / final_name
@@ -228,6 +228,12 @@ def batch_from_template(
 
                 staged = temp_root / final_name
                 _shutil.copytree(tpl_dir, staged)
+                content = staged / "draft_content.json"
+                raw = content.read_bytes()
+                if json.loads(raw) != tpl_json:
+                    raise ValueError("生成过程中母版已变化")
+                if raw.startswith(b"\xef\xbb\xbf"):
+                    content.write_bytes(raw[3:])
                 temp_folder = draft.DraftFolder(str(temp_root))
                 script = temp_folder.load_template(final_name)
 
@@ -337,10 +343,23 @@ def batch_from_template(
                         item_warnings.append(f"未在模板文字槽位中找到待替换原文本: {unmatched}")
 
                 script.save()
-                out_json = json.loads((staged / "draft_content.json").read_text(encoding="utf-8"))
+                out_json = json.loads((staged / "draft_content.json").read_text(encoding="utf-8-sig"))
                 if out_json.get("group_container") or out_json.get("groups") or (out_json.get("materials") or {}).get("drafts"):
                     raise ValueError("禁止生成包含分组或复合片段的草稿")
 
+                # Template copies must have separate identities in the native project index.
+                out_json["id"] = str(uuid.uuid4()).upper()
+                if "name" in out_json:
+                    out_json["name"] = final_name
+                content.write_text(json.dumps(out_json,ensure_ascii=False,allow_nan=False),"utf-8")
+                metadata = staged / "draft_meta_info.json"
+                meta = json.loads(metadata.read_bytes()) if metadata.is_file() else {}
+                meta.update(draft_id=str(uuid.uuid4()).upper(),draft_name=final_name)
+                if "draft_fold_path" in meta:
+                    meta["draft_fold_path"] = dest.as_posix()
+                metadata.write_text(json.dumps(meta,ensure_ascii=False,allow_nan=False),"utf-8")
+                if json.loads(content.read_bytes())!=out_json or json.loads(metadata.read_bytes())!=meta:
+                    raise OSError("模板输出回读失败")
                 if allow_replace and dest.exists():
                     from . import engine as _eng
                     for managed in _eng.PROJECTS_DIR.glob("*.json"):
@@ -424,7 +443,7 @@ def inspect_draft_compatibility(
             "template_compatible": fmt == "plain_json",
         }
         if fmt == "plain_json":
-            data = json.loads((draft_dir / "draft_content.json").read_text(encoding="utf-8"))
+            data = json.loads((draft_dir / "draft_content.json").read_text(encoding="utf-8-sig"))
             required_keys = ["canvas_config", "tracks", "materials"]
             missing = [k for k in required_keys if k not in data]
             detail["schema_version"] = data.get("version") or data.get("new_version")

@@ -69,6 +69,8 @@ with tempfile.TemporaryDirectory() as tmp:
     cmd=[sys.executable,'-B','-X','utf8',str(Path(__file__).resolve())]
     with e.project_guard(k):
         subprocess.run(cmd+['lock'],timeout=20,check=True)
+    # V3.7 skips empty commits: provide a real pending edit for the crash injection.
+    e.update_node(k,e.load_project(k)['nodes'][1]['node_id'],dict(text="B"))
     assert subprocess.run(cmd+['kill'],timeout=20).returncode==57
     assert cc.marker(k).is_file() and sg.preview_draft_sync(k)['sync_mode']=='recovery_required'
     assert f.read_bytes()==before

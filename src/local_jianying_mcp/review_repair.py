@@ -97,13 +97,16 @@ def audit_project_issues(
                 auto_fixable=not (n.get("keyframes") or n.get("rotation")),
             )
         elif t == "possible_text_overlap":
-            nid = it["nodes"][1]
+            nid0, nid = it["nodes"][0], it["nodes"][1]
+            n0 = nodes_by_id.get(nid0, {})
             n = nodes_by_id.get(nid, {})
+            end0 = float(n0.get("start_sec", 0.0)) + float(n0.get("duration_sec", 0.0))
+            end1 = float(n.get("start_sec", 0.0)) + float(n.get("duration_sec", 0.0))
             add_issue(
                 category="subtitle_overlap",
                 severity="warning",
                 start_sec=float(it.get("start_sec", n.get("start_sec", 0.0))),
-                end_sec=float(n.get("start_sec", 0.0)) + float(n.get("duration_sec", 0.0)),
+                end_sec=min(end0, end1) if (n0 and n) else end1,
                 track_name=n.get("track_name"),
                 node_id=nid,
                 evidence=it,
@@ -256,7 +259,6 @@ def surgical_repair_project(
 
     # 分离经典 qa28 操作与扩展外科操作，在同一内存中一次性预演/提交
     by_id = {n["node_id"]: n for n in project["nodes"]}
-    proj_fps = timecode.project_fps_fraction(project)
 
     for act in actions:
         nid = str(act.get("node_id") or "")
@@ -305,37 +307,37 @@ def surgical_repair_project(
             if act.get("fade_out_sec") is not None:
                 n["fade_out_sec"] = max(0.0, float(act["fade_out_sec"]))
         elif op == "trim_or_nudge_frames":
-            if n.get("locked_frames") and not act.get("unlock_override"):
-                raise ValueError(f"节点 {nid} 已锁定帧，禁止返修移动")
-            sf = int(n["start_frame"]) if n.get("start_frame") is not None else timecode.sec_to_frame(float(n["start_sec"]), proj_fps)
-            df = int(n["duration_frames"]) if n.get("duration_frames") is not None else max(1, timecode.sec_to_frame(float(n["duration_sec"]), proj_fps))
-            sf += int(act.get("delta_start_frames", 0))
-            df += int(act.get("delta_duration_frames", 0))
-            if sf < 0 or df <= 0:
-                raise ValueError("调整后帧位置或帧长无效")
-            n["start_frame"] = sf
-            n["duration_frames"] = df
-            n["start_sec"] = round(timecode.frame_to_sec(sf, proj_fps), 9)
-            n["duration_sec"] = round(timecode.frame_to_sec(df, proj_fps), 9)
-            dsf = int(act.get("delta_source_start_frames", 0))
-            if dsf != 0 and n["track_type"] in ("video", "audio") and n.get("media_type") != "image":
-                src_f = int(n.get("source_start_frame") or timecode.sec_to_frame(float(n.get("source_start_sec", 0.0)), proj_fps)) + dsf
-                if src_f < 0:
-                    raise ValueError("源起帧不能为负")
-                n["source_start_frame"] = src_f
-                n["source_start_sec"] = round(timecode.frame_to_sec(src_f, proj_fps), 9)
-            engine.validate_visual(n)
+            engine._nudge_node(project, n, act.get("delta_start_frames",0), act.get("delta_source_start_frames",0),
+                               act.get("delta_duration_frames",0), act.get("unlock_override") is True)
         elif op == "wrap_subtitle":
             if n["track_type"] != "text":
                 raise ValueError("wrap_subtitle 仅支持文字节点")
             ori = "portrait" if int(project["height"]) > int(project["width"]) else "landscape"
-            wrapped = subtitles_pro.wrap_chinese_subtitle(str(n.get("text") or ""), orientation=ori, max_units_per_line=act.get("max_units_per_line"))
-            n["text"] = wrapped["wrapped_text"]
+            orig_t = str(n.get("text") or "")
+            wrapped = subtitles_pro.wrap_chinese_subtitle(orig_t, orientation=ori, max_units_per_line=act.get("max_units_per_line"))
+            new_t = wrapped["wrapped_text"]
+            n["text"] = new_t
+            if new_t != orig_t and n.get("style_ranges"):
+                old_to_c: dict[int, int] = {}
+                c_i = 0
+                for ii, ch in enumerate(orig_t):
+                    old_to_c[ii] = c_i
+                    if ch not in ("\n", "\r"):
+                        c_i += 1
+                old_to_c[len(orig_t)] = c_i
+                c_to_new = [ii for ii, ch in enumerate(new_t) if ch not in ("\n", "\r")]
+                remapped = []
+                for sr in n["style_ranges"]:
+                    ca = old_to_c.get(max(0, min(len(orig_t), int(sr.get("start", 0)))), 0)
+                    cb = old_to_c.get(max(0, min(len(orig_t), int(sr.get("end", 0)))), 0)
+                    if cb > ca and ca < len(c_to_new):
+                        remapped.append({**sr, "start": c_to_new[ca], "end": c_to_new[min(cb - 1, len(c_to_new) - 1)] + 1})
+                n["style_ranges"] = remapped or None
         elif op == "set_field":
             patch = act.get("patch")
             if not isinstance(patch, dict) or not patch:
                 raise ValueError("set_field 需要非空 patch 字典")
-            n.update(engine.normalize_patch(n, patch))
+            n.update(engine.normalize_patch(n, patch, project))
         else:
             raise ValueError(f"未知返修操作: {op}")
 

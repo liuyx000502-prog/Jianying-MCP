@@ -20,6 +20,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+import threading
+import uuid
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -37,8 +39,8 @@ COMPAT_MCP_VERSION = "0.8.123"
 # 物理防火墙：严禁调用会触发剪映内置 Agent 或消耗积分的路由
 FORBIDDEN_CREDIT_PREFIXES = ("/editor/task", "/hub/", "/hub")
 
-# 进程内 + 持久化导出幂等台账：request_id -> {signature, pid, job_id, mode, directory, expected_output_path, terminal_result}
-_EXPORT_REQUESTS: dict[str, dict[str, Any]] = {}
+# Durable before dispatch: never accept an in-memory-only submission as a receipt.
+_LEDGER_LOCK = threading.Lock()
 
 
 def _ledger_path() -> Path:
@@ -49,31 +51,89 @@ def _ledger_path() -> Path:
 
 def _load_export_ledger() -> dict[str, dict[str, Any]]:
     lp = _ledger_path()
-    data: dict[str, dict[str, Any]] = {}
-    if lp.is_file():
-        try:
-            raw = json.loads(lp.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                data.update(raw)
-        except Exception:
-            pass
-    data.update(_EXPORT_REQUESTS)
+    try:
+        data = json.loads(lp.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise ValueError(f"导出台账损坏，已停止提交。请保留并核对 {lp}") from exc
+    if not isinstance(data, dict) or any(not isinstance(r, dict) or not r.get("signature") for r in data.values()):
+        raise ValueError(f"无效导出台账，禁止重复提交: {lp}")
     return data
 
 
-def _save_export_record(req_id: str, record: dict[str, Any]) -> None:
-    _EXPORT_REQUESTS[req_id] = record
-    try:
-        lp = _ledger_path()
-        all_rec = _load_export_ledger()
-        all_rec[req_id] = record
-        # 仅保留最近 200 条记录防台账膨胀
-        if len(all_rec) > 200:
-            for k in list(all_rec.keys())[:-200]:
-                all_rec.pop(k, None)
-        lp.write_text(json.dumps(all_rec, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+def _save_export_record(req_id: str, record: dict[str, Any], *, reserve: bool = False) -> bool:
+    """Serialize read/modify/replace across clients; hold no lock during a bridge call."""
+    import msvcrt
+    lp = _ledger_path()
+    with _LEDGER_LOCK, lp.with_suffix(".lock").open("a+b") as lock:
+        deadline = time.monotonic() + 8
+        while True:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("导出台账正忙，先查询原 request_id，勿重复提交") from exc
+                time.sleep(0.04)
+        try:
+            records = _load_export_ledger()
+            old = records.get(req_id)
+            if old:
+                if old["signature"] != record["signature"]:
+                    raise ValueError("request_id 已用于不同导出参数")
+                if reserve or old.get("terminal_result"):
+                    return False
+                if old.get("job_id") and old["job_id"] != record.get("job_id"):
+                    raise ValueError("同一 request_id 对应不同任务，停止更新台账")
+            records[req_id] = record
+            tmp = lp.with_name(f"{lp.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with tmp.open("x", encoding="utf-8") as f:
+                    json.dump(records, f, ensure_ascii=False, allow_nan=False, separators=(",",":"))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, lp)
+                if _load_export_ledger().get(req_id) != json.loads(json.dumps(record)):
+                    raise OSError("原生导出记录回读失败，禁止重复提交")
+            finally:
+                tmp.unlink(missing_ok=True)
+            return True
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _terminal(req_id, rec, job):
+    """Apply the same output checks to direct polling and reconnects."""
+    st = str(job.get("status") or "").lower()
+    editor = rec["mode"] == "editor"
+    if st not in ("completed", "failed", "canceled", "cancelled", "partial") and not (editor and job.get("terminal")):
+        return None
+    out = job.get("videoPath") if editor else (job.get("outputPath") or job.get("videoPath"))
+    if not editor and not out and not rec.get("existing_output_detected"):
+        out = rec.get("expected_output_path")
+    checked = bool(st == "completed" and out and _validate_mp4_mov_ftyp(Path(out)))
+    status = st or "failed"
+    if st == "completed":
+        if not editor and not out and rec.get("existing_output_detected"):
+            status = "output_path_unknown"
+        elif (out and not checked) or (not out and rec.get("expects_video",True)):
+            status = "invalid_output"
+        else:
+            status = "exported"
+    result = dict(status=status, engine="jianying_native_"+rec["mode"], zero_credit=True,
+                  request_id=req_id, job_id=rec["job_id"], draft_path=rec.get("draft_path"),
+                  output_path=out, ftyp_verified=checked, native_result=job,
+                  size_bytes=Path(out).stat().st_size if out and Path(out).is_file() else 0)
+    if editor:
+        result.update(editor_project_id=rec["editor_project_id"],artifacts=job.get("artifacts"))
+    else:
+        result.update(existing_output_detected=rec.get("existing_output_detected"),sync_info=rec.get("sync_info"))
+    rec.update(phase="terminal", terminal_result=result)
+    _save_export_record(req_id, rec)
+    return result
 
 
 def _scan_matching_output_files(directory: str | None, title: str | None, ext: str | None = None) -> list[dict[str, Any]]:
@@ -82,21 +142,36 @@ def _scan_matching_output_files(directory: str | None, title: str | None, ext: s
     dp = Path(directory)
     if not dp.is_dir():
         return []
-    out: list[dict[str, Any]] = []
+    entries: list[tuple[float, Path, int]] = []
     prefix = (title or "").lower()
-    for p in sorted(dp.iterdir(), key=lambda x: x.stat().st_mtime if x.is_file() else 0, reverse=True):
-        if not p.is_file():
+    try:
+        items = list(dp.iterdir())
+    except OSError:
+        return []
+    for p in items:
+        try:
+            if not p.is_file():
+                continue
+            if ext and p.suffix.lower().lstrip(".") != ext.lower().lstrip("."):
+                continue
+            if prefix and not p.stem.lower().startswith(prefix):
+                continue
+            st = p.stat()
+            entries.append((st.st_mtime, p, st.st_size))
+        except OSError:
             continue
-        if ext and p.suffix.lower().lstrip(".") != ext.lower().lstrip("."):
+    entries.sort(key=lambda x: x[0], reverse=True)
+    out: list[dict[str, Any]] = []
+    for _, p, sz in entries[:20]:
+        try:
+            out.append({
+                "path": str(p.resolve()),
+                "size_bytes": sz,
+                "ftyp_verified": _validate_mp4_mov_ftyp(p) if p.suffix.lower() in (".mp4", ".mov") else None,
+            })
+        except OSError:
             continue
-        if prefix and not p.stem.lower().startswith(prefix):
-            continue
-        out.append({
-            "path": str(p.resolve()),
-            "size_bytes": p.stat().st_size,
-            "ftyp_verified": _validate_mp4_mov_ftyp(p) if p.suffix.lower() in (".mp4", ".mov") else None,
-        })
-    return out[:20]
+    return out
 
 
 def query_native_export_status(
@@ -112,19 +187,43 @@ def query_native_export_status(
     scan_title = title or (rec or {}).get("title")
     discovered = _scan_matching_output_files(scan_dir, scan_title)
     live_job = None
-    if rec and bridge.get("available") and rec.get("pid") == bridge.get("pid") and rec.get("mode") == "editor" and rec.get("job_id") and rec.get("editor_project_id"):
-        try:
-            q_code, q_body = _http_json(
-                bridge["origin"], "/editor/control", bridge["token"],
-                method="POST",
-                body={"projectId": rec["editor_project_id"], "jobId": rec["job_id"], "operation": "export_status"},
-                protocol=bridge["protocol"],
-                timeout_sec=5.0,
-            )
-            if q_code == 200:
-                live_job = q_body
-        except Exception:
-            pass
+    if rec and not rec.get("terminal_result") and bridge.get("available") and rec.get("pid") == bridge.get("pid") and rec.get("job_id"):
+        if rec.get("mode") == "editor" and rec.get("editor_project_id"):
+            try:
+                q_code, q_body = _http_json(
+                    bridge["origin"], "/editor/control", bridge["token"],
+                    method="POST",
+                    body={"projectId": rec["editor_project_id"], "jobId": rec["job_id"], "operation": "export_status"},
+                    protocol=bridge["protocol"],
+                    timeout_sec=5.0,
+                )
+                if q_code == 200:
+                    live_job = q_body
+            except (OSError, RuntimeError, ValueError):
+                pass
+            if live_job:
+                _terminal(request_id, rec, live_job)
+        elif rec.get("mode") == "session" and rec.get("session_id"):
+            try:
+                p_code, p_body = _http_json(
+                    bridge["origin"],
+                    f"/infinite-canvas/session/{rec['session_id']}/jsb",
+                    bridge["token"],
+                    method="POST",
+                    body={"method": "getMcpVideoExport", "params": {"jobId": rec["job_id"]}},
+                    protocol=bridge["protocol"],
+                    timeout_sec=5.0,
+                )
+                if p_code == 200 and p_body.get("code") == 1:
+                    live_job = p_body.get("data") or {}
+            except (OSError, RuntimeError, ValueError):
+                pass
+            if live_job and _terminal(request_id, rec, live_job):
+                try:
+                    _http_json(bridge["origin"], f"/infinite-canvas/session/{rec['session_id']}",
+                               bridge["token"], method="DELETE", protocol=bridge["protocol"], timeout_sec=5.0)
+                except (OSError, RuntimeError, ValueError):
+                    pass
     return {
         "request_id": request_id,
         "record": rec,
@@ -373,27 +472,50 @@ def run_lyra_cli(
     env["LOCAL_JY_LYRA_ARGS_JSON"] = json.dumps(list(args), ensure_ascii=False)
     if cwd:
         env["LOCAL_JY_LYRA_CWD"] = str(cwd)
+    else:
+        env.pop("LOCAL_JY_LYRA_CWD", None)
 
-    proc = subprocess.run(
+    timeout_val = max(5.0, float(timeout_sec))
+    proc = subprocess.Popen(
         [str(inst["bun_exe"]), "-"],
-        input=_BUN_SPAWN_LYRA_JS,
-        creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0),
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         text=True,
         encoding="utf-8",
         errors="replace",
         env=env,
         cwd=cwd or str(engine.BASE_DIR),
-        timeout=max(5.0, float(timeout_sec)),
     )
-    payload = _parse_lyra_json_stdout(proc.stdout)
+    try:
+        out_str, err_str = proc.communicate(input=_BUN_SPAWN_LYRA_JS, timeout=timeout_val)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=5.0,
+                )
+            except Exception:
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5.0)
+        except Exception:
+            pass
+        raise
+    payload = _parse_lyra_json_stdout(out_str)
     ok = proc.returncode == 0 and (payload is None or payload.get("err_code", 0) == 0)
     return {
         "ok": ok,
         "exit_code": proc.returncode,
         "payload": payload,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
+        "stdout": out_str,
+        "stderr": err_str,
         "version": inst.get("version"),
     }
 
@@ -476,6 +598,10 @@ def read_native_draft(
 
     if include_xml:
         sync_args = ["draft", "blueprint", "sync", "--ref", ref, "--include-tracks"]
+        if resolved_dir is not None:
+            sync_args.extend(["--dir", str(resolved_dir.parent)])
+        elif drafts_dir:
+            sync_args.extend(["--dir", str(drafts_dir)])
         sy = run_lyra_cli(sync_args, timeout_sec=60.0)
         if sy["ok"] and isinstance(sy["payload"], dict):
             sres = sy["payload"].get("result") or {}
@@ -527,7 +653,7 @@ def render_lyra_preview(
         raise ValueError(f"compare_without 不支持 '{compare_without}'，可选: {sorted(allowed_compare)}")
 
     ref, resolved = _resolve_lyra_draft_ref(draft_name_or_path)
-    if resolved and Path(draft_name_or_path).is_absolute():
+    if resolved is not None:
         configured=engine.detect_jianying_drafts_dir()
         if not configured or resolved.resolve().parent!=configured.resolve():
             raise ValueError("原生引擎只按草稿名定位；路径不在当前草稿箱，拒绝预览同名其他草稿")
@@ -792,14 +918,14 @@ def discover_http_bridge(timeout_sec: float = 1.5) -> dict[str, Any]:
         port = info.get("port")
         token = info.get("token")
         pid = info.get("pid")
-        if not isinstance(port, int) or not (1 <= port <= 65535) or not isinstance(token, str) or not token:
+        if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535) or not isinstance(token, str) or not token:
             last_reason = "invalid_discovery_payload"
             continue
 
         origin = f"http://127.0.0.1:{port}"
         try:
             status, health = _http_json(origin, "/.infinite-canvas-native-bridge/health", token, method="GET", timeout_sec=timeout_sec)
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             last_reason = "bridge_unreachable_or_starting"
             continue
 
@@ -826,7 +952,7 @@ def discover_http_bridge(timeout_sec: float = 1.5) -> dict[str, Any]:
             if h_status == 200 and h_body.get("ok") is True and isinstance(h_body.get("selectedProtocol"), int):
                 selected_protocol = int(h_body["selectedProtocol"])
                 handshake_ok = True
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             pass
 
         return {
@@ -1099,6 +1225,8 @@ def export_native_video(
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", req_id):
         raise ValueError("request_id 仅允许字母、数字、下划线和短横线（1-128 字符）")
 
+    if project_id and draft_path:
+        raise ValueError("请只传 project_id 或 draft_path，避免导出错误工程")
     opts = _validate_export_options(title, directory, resolution, fmt, frame_rate, outputs)
     ledger = _load_export_ledger()
 
@@ -1132,7 +1260,14 @@ def export_native_video(
 
     # 幂等签名校验（先查进程内与落盘台账）
     sig = engine.digest([str(resolved_draft_path), mode, opts])
+    from .sync_guard import _draft_content_hash
+    draft_hash = _draft_content_hash(resolved_draft_path)
+    if draft_hash == "missing":
+        raise ValueError("未找到草稿内容，停止导出")
     existing = ledger.get(req_id)
+    if existing and (existing.get("draft_hash",draft_hash) != draft_hash or
+                     (project_id and existing.get("revision") and existing["revision"] != engine.revision(proj))):
+        raise ValueError("该 request_id 对应的草稿或工程版本已改变，请先查询历史任务，不可当成当前版本")
     if existing and existing.get("signature") != sig:
         raise ValueError(f"request_id '{req_id}' 已用于其他导出参数，请更换新的 request_id")
 
@@ -1219,6 +1354,32 @@ def export_native_video(
     proto = bridge["protocol"]
     deadline = time.monotonic() + max(10.0, float(wait_timeout_sec))
 
+    def reserve(**kw):
+        if (_draft_content_hash(resolved_draft_path) != draft_hash or
+                (project_id and engine.revision(engine.load_project(project_id)) != engine.revision(proj))):
+            raise ValueError("提交前草稿或工程已变化，未提交导出")
+        record = dict(signature=sig, phase="submitting", pid=bridge.get("pid"), mode=effective_mode,
+                      draft_hash=draft_hash,revision=engine.revision(proj) if project_id else None,
+                      directory=opts["directory"], title=opts["title"], draft_path=str(resolved_draft_path),
+                      expects_video="video" in (opts.get("outputs") or ["video"]), **kw)
+        if not _save_export_record(req_id, record, reserve=True):
+            return None
+        return record
+
+    def dispatch(*args,**kw):
+        # The caller must get the generated identifier even if the response was lost.
+        try:
+            return _http_json(*args,**kw)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return 0, {"error":type(exc).__name__}
+
+    def uncertain(code, rec):
+        return dict(status="export_unknown",request_id=req_id,job_id=rec.get("job_id"),
+                    phase=rec["phase"],http_code=code,expected_directory=opts["directory"],
+                    message="提交后未获得可靠回执，请用原 request_id 调用 query_native_export_status，勿重复提交。")
+
+    duplicate = dict(status="already_submitted",request_id=req_id,
+                     message="另一客户端已登记，请用 query_native_export_status 查询，勿重复提交")
     if effective_mode == "session":
         index_deadline=min(deadline,time.monotonic()+20)
         while True:
@@ -1238,10 +1399,17 @@ def export_native_video(
         if s_code != 200 or not s_body.get("session_id"):
             raise RuntimeError(f"创建剪映原生导出会话失败(HTTP {s_code}): {s_body}")
         session_id = str(s_body["session_id"])
+        keep_session = False
         try:
             ext = (opts.get("format") or "MP4").lower()
             out_file = str(Path(opts["directory"]) / f"{opts['title']}.{ext}")
-            jsb_code, jsb_body = _http_json(
+            rec = reserve(session_id=session_id, expected_output_path=out_file,
+                          existing_output_detected=existing_output_detected, sync_info=sync_info)
+            if not rec:
+                return duplicate
+            # A lost start/poll response does not prove that the client stopped exporting.
+            keep_session = True
+            jsb_code, jsb_body = dispatch(
                 origin,
                 f"/infinite-canvas/session/{session_id}/jsb",
                 token,
@@ -1259,22 +1427,13 @@ def export_native_video(
                 timeout_sec=30.0,
             )
             if jsb_code != 200 or jsb_body.get("code") != 1 or not (jsb_body.get("data") or {}).get("jobId"):
-                raise RuntimeError(f"剪映原生导出启动失败(HTTP {jsb_code}): {jsb_body}")
+                return uncertain(jsb_code, rec)
             job_id = str(jsb_body["data"]["jobId"])
-            rec = {
-                "signature": sig,
-                "pid": bridge.get("pid"),
-                "job_id": job_id,
-                "mode": "session",
-                "directory": opts["directory"],
-                "title": opts["title"],
-                "expected_output_path": out_file,
-                "existing_output_detected": existing_output_detected,
-            }
+            rec.update(phase="running", job_id=job_id)
             _save_export_record(req_id, rec)
 
             while True:
-                p_code, p_body = _http_json(
+                p_code, p_body = dispatch(
                     origin,
                     f"/infinite-canvas/session/{session_id}/jsb",
                     token,
@@ -1284,45 +1443,31 @@ def export_native_video(
                     timeout_sec=15.0,
                 )
                 if p_code != 200 or p_body.get("code") != 1:
-                    raise RuntimeError(f"查询剪映导出状态失败(HTTP {p_code}): {p_body}")
+                    return uncertain(p_code, rec)
                 job = p_body.get("data") or {}
-                st = str(job.get("status") or "").lower()
-                if st in ("completed", "failed", "canceled", "cancelled"):
-                    out_p = job.get("outputPath") or job.get("videoPath") or out_file
-                    ftyp_ok = _validate_mp4_mov_ftyp(Path(out_p)) if (st == "completed" and out_p) else False
-                    result = {
-                        "status": "exported" if (st == "completed" and ftyp_ok) else ("failed" if st != "completed" else "invalid_output"),
-                        "engine": "jianying_native_session",
-                        "zero_credit": True,
-                        "request_id": req_id,
-                        "job_id": job_id,
-                        "draft_path": str(resolved_draft_path),
-                        "output_path": out_p,
-                        "ftyp_verified": ftyp_ok,
-                        "existing_output_detected": existing_output_detected,
-                        "size_bytes": Path(out_p).stat().st_size if (out_p and Path(out_p).is_file()) else 0,
-                        "native_result": job,
-                        "sync_info": sync_info,
-                    }
-                    rec["terminal_result"] = result
-                    _save_export_record(req_id, rec)
+                result = _terminal(req_id, rec, job)
+                if result:
+                    keep_session = False
                     return result
                 if time.monotonic() >= deadline:
+                    keep_session = True
                     return {
                         "status": "timeout_running",
                         "engine": "jianying_native_session",
                         "zero_credit": True,
                         "request_id": req_id,
                         "job_id": job_id,
+                        "session_id": session_id,
                         "draft_path": str(resolved_draft_path),
-                        "message": "导出仍在剪映后台执行中，请检查目标目录，勿更换 request_id 重复发起导出。",
+                        "message": "导出仍在剪映后台执行中，请调用 query_native_export_status 查询进度或检查目标目录，勿更换 request_id 重复发起导出。",
                     }
                 time.sleep(0.8)
         finally:
-            try:
-                _http_json(origin, f"/infinite-canvas/session/{session_id}", token, method="DELETE", protocol=proto, timeout_sec=5.0)
-            except Exception:
-                pass
+            if not keep_session:
+                try:
+                    _http_json(origin, f"/infinite-canvas/session/{session_id}", token, method="DELETE", protocol=proto, timeout_sec=5.0)
+                except Exception:
+                    pass
 
     # editor 模式（/editor/control，多产物 video/audio/gif/subtitle）
     st_code, st_body = _http_json(origin, "/editor/state", token, method="GET", protocol=proto, timeout_sec=5.0)
@@ -1335,10 +1480,18 @@ def export_native_video(
         }
     active_pid = str(st_body["projectId"])
     meta_path=resolved_draft_path/"draft_meta_info.json"
-    target_id=json.loads(meta_path.read_text("utf-8-sig")).get("draft_id") if meta_path.is_file() else None
+    target_id = None
+    if meta_path.is_file():
+        try:
+            target_id = json.loads(meta_path.read_text("utf-8-sig")).get("draft_id")
+        except (OSError, ValueError):
+            target_id = None
     if not target_id or str(target_id).casefold()!=active_pid.casefold():
         return {"status":"wrong_active_project","message":"当前剪映工程与目标不符，未导出。"}
-    c_code, c_body = _http_json(
+    rec_ed = reserve(editor_project_id=active_pid)
+    if not rec_ed:
+        return duplicate
+    c_code, c_body = dispatch(
         origin,
         "/editor/control",
         token,
@@ -1356,21 +1509,13 @@ def export_native_video(
         timeout_sec=30.0,
     )
     if c_code != 200 or not c_body.get("jobId"):
-        raise RuntimeError(f"剪映多轨导出启动失败(HTTP {c_code}): {c_body}")
+        return uncertain(c_code, rec_ed)
     job_id = str(c_body["jobId"])
-    rec_ed = {
-        "signature": sig,
-        "pid": bridge.get("pid"),
-        "job_id": job_id,
-        "mode": "editor",
-        "editor_project_id": active_pid,
-        "directory": opts["directory"],
-        "title": opts["title"],
-    }
+    rec_ed.update(phase="running", job_id=job_id)
     _save_export_record(req_id, rec_ed)
 
     while True:
-        q_code, q_body = _http_json(
+        q_code, q_body = dispatch(
             origin,
             "/editor/control",
             token,
@@ -1380,25 +1525,9 @@ def export_native_video(
             timeout_sec=15.0,
         )
         if q_code != 200:
-            raise RuntimeError(f"查询多轨导出状态失败(HTTP {q_code}): {q_body}")
-        st = str(q_body.get("status") or "").lower()
-        if q_body.get("terminal") or st in ("completed", "partial", "failed"):
-            vpath = q_body.get("videoPath")
-            ftyp_ok = _validate_mp4_mov_ftyp(Path(vpath)) if vpath else None
-            result = {
-                "status": "exported" if st == "completed" else st,
-                "engine": "jianying_native_editor",
-                "zero_credit": True,
-                "request_id": req_id,
-                "job_id": job_id,
-                "editor_project_id": active_pid,
-                "output_path": vpath,
-                "ftyp_verified": ftyp_ok,
-                "artifacts": q_body.get("artifacts"),
-                "native_result": q_body,
-            }
-            rec_ed["terminal_result"] = result
-            _save_export_record(req_id, rec_ed)
+            return uncertain(q_code, rec_ed)
+        result = _terminal(req_id, rec_ed, q_body)
+        if result:
             return result
         if time.monotonic() >= deadline:
             return {

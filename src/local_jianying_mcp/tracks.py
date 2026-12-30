@@ -1,6 +1,7 @@
 """Map editorial roles to independent, labelled Jianying tracks."""
 import json
 import re
+from . import timecode
 from collections import Counter
 from pathlib import Path
 
@@ -30,14 +31,17 @@ def choose(kind,track,role,source=""):
 
 def place(project,n):
     base=n["track_name"]
-    start=round(n["start_sec"]*1000000)
-    end=start+round(n["duration_sec"]*1000000)
+    fps=timecode.project_fps_fraction(project)
+    start,duration=timecode.target_us(n,fps)
+    end=start+duration
+    def overlaps(x):
+        a,b=timecode.target_us(x,fps)
+        return a<end and a+b>start
     k=1
     while True:
         track=base if k==1 else f"{base} #{k}"
         if not any(x["track_type"]==n["track_type"] and x["track_name"]==track
-                   and round(x["start_sec"]*1000000)<end
-                   and round((x["start_sec"]+x["duration_sec"])*1000000)>start for x in project["nodes"]):
+                   and overlaps(x) for x in project["nodes"]):
             n["track_name"]=track
             return
         k+=1

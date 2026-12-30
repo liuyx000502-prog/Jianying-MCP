@@ -170,7 +170,9 @@ def check_rights(project,*,isolated_probe=False):
     for n in project.get("nodes",[]):
         for _,cat,v in _iter_node_resource_refs(n):
             if isinstance(v,str) and v.startswith("jy34:"):
-                _,slot,rid=v.split(":")
+                parts=v.split(":")
+                if len(parts)!=3:raise ValueError(f"动态资源引用格式无效: {v}")
+                _,slot,rid=parts
                 if cat!=slot:raise ValueError("动态资源所属轨道不符")
             elif cat=="sticker" and n.get("selected_online"):
                 slot,rid=cat,n["resource_id"]
@@ -292,11 +294,13 @@ def review(name):
     if origin.get("binding")!=get(t,rid):raise ValueError("试样对应的素材已变化，需重新试样")
     def contains(value):
         if isinstance(value,dict):
-            return str(value.get("resource_id",""))==rid or str((value.get("font") or {}).get("id",""))==rid or any(contains(v) for v in value.values())
+            fval=value.get("font")
+            fid=str(fval.get("id","")) if isinstance(fval,dict) else ""
+            return str(value.get("resource_id",""))==rid or fid==rid or any(contains(v) for v in value.values())
         if isinstance(value,list):return any(contains(v) for v in value)
         if isinstance(value,str) and value.startswith("{"):return contains(catalog.obj(value))
         return False
-    if not raw.lstrip().startswith(b"{") or not contains(json.loads(raw)["materials"]):
+    if not raw.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{") or not contains(json.loads(raw)["materials"]):
         raise ValueError("试样非明文或未写入目标编号，不将画面归因于该素材")
     times=[.04,.20,.41,.9]
     if cat.endswith("_outro"):times=[2.01,2.17,2.33,2.46] if t=="anim_video" else [2.52,2.66,2.81,2.95]

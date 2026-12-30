@@ -312,6 +312,8 @@ def _sanitize_name(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name.strip()).strip(". ")
     if not cleaned:
         raise ValueError("名称不能为空或仅包含非法字符")
+    if re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?", cleaned):
+        raise ValueError(f"名称不能使用 Windows 保留设备名: {name}")
     return cleaned
 
 
@@ -433,11 +435,14 @@ def save_project(project: dict[str, Any], expected_revision=None, *, _locked=Fal
     path=_project_file(project['project_id'])
     with nullcontext() if _locked else project_guard(project['project_id']):
         if expected_revision is not None or hasattr(project,'loaded_hash'):
-            disk=json.loads(path.read_text('utf8'))
-            if expected_revision is not None and revision(disk)!=expected_revision:
-                raise ValueError('工程已变更，请重新读取')
-            if hasattr(project,'loaded_hash') and digest(disk)!=project.loaded_hash:
-                raise ValueError('工程已变更，拒绝覆盖其他客户端的修改')
+            if not path.is_file():
+                raise FileNotFoundError(f"托管项目已移走或不存在，拒绝重新创建: {project['project_id']}")
+            else:
+                disk=json.loads(path.read_text('utf8'))
+                if expected_revision is not None and revision(disk)!=expected_revision:
+                    raise ValueError('工程已变更，请重新读取')
+                if hasattr(project,'loaded_hash') and digest(disk)!=project.loaded_hash:
+                    raise ValueError('工程已变更，拒绝覆盖其他客户端的修改')
         from .dynamic import validate_changes
         validate_changes(project, json.loads(path.read_bytes()) if path.exists() else {})
         result=_persist_project(project)
@@ -447,19 +452,38 @@ def save_project(project: dict[str, Any], expected_revision=None, *, _locked=Fal
 
 @contextmanager
 def project_guard(project_id):
-    import msvcrt
     path=_project_file(project_id)
     with path.with_suffix('.lock').open('a+b') as guard:
-        guard.seek(0)
-        try: msvcrt.locking(guard.fileno(),msvcrt.LK_NBLCK,1)
-        except OSError as ex: raise ValueError('其他客户端正在保存，请重新读取') from ex
+        import msvcrt
+        from .consistency import marker
         try:
-            from .consistency import marker
-            if marker(project_id).exists():raise ValueError("上次同步未完成，请先检查 "+str(marker(project_id)))
+            import win32con, win32file, pywintypes
+        except ImportError:
+            win32file = None
+        if win32file:
+            hfile = msvcrt.get_osfhandle(guard.fileno())
+            overlapped = pywintypes.OVERLAPPED()
+            try:
+                win32file.LockFileEx(hfile, win32con.LOCKFILE_EXCLUSIVE_LOCK | win32con.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, overlapped)
+            except pywintypes.error as ex:
+                raise ValueError("其他客户端正在保存，请重新读取") from ex
+        else:
+            guard.seek(0)
+            try:
+                msvcrt.locking(guard.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError as ex:
+                raise ValueError("其他客户端正在保存，请重新读取") from ex
+        try:
+            if marker(project_id).exists():
+                raise ValueError("上次同步未完成，请先检查 "+str(marker(project_id)))
             yield
         finally:
-            guard.seek(0)
-            msvcrt.locking(guard.fileno(),msvcrt.LK_UNLCK,1)
+            if win32file:
+                win32file.UnlockFileEx(hfile, 0, 1, overlapped)
+            else:
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(),msvcrt.LK_UNLCK,1)
+
 
 def _persist_project(project: dict[str, Any]) -> Path:
     project["updated_at"] = _now_iso()
@@ -468,8 +492,14 @@ def _persist_project(project: dict[str, Any]) -> Path:
         return path
     tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     try:
-        tmp.write_text(json.dumps(project, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        payload = json.dumps(project, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        with tmp.open("xb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.replace(path)
+        if path.read_bytes() != payload:
+            raise OSError("工程保存回读不一致，未确认写入，请重新读取工程")
     finally:
         tmp.unlink(missing_ok=True)
     return path
@@ -586,14 +616,14 @@ def inspect_media(file_path: str) -> dict[str, Any]:
         tags = v_stream.get("tags") or {}
         if tags.get("rotate") not in (None, ""):
             try:
-                rotation = int(float(tags["rotate"]))
+                rotation = int(round(float(tags["rotate"])))
             except (TypeError, ValueError):
                 rotation = 0
-        else:
+        if rotation == 0:
             for sd in v_stream.get("side_data_list") or []:
                 if isinstance(sd, dict) and sd.get("rotation") is not None:
                     try:
-                        rotation = int(float(sd["rotation"]))
+                        rotation = int(round(float(sd["rotation"])))
                         break
                     except (TypeError, ValueError):
                         pass
@@ -624,6 +654,8 @@ def inspect_media(file_path: str) -> dict[str, Any]:
         "avg_frame_rate": avg_rate_raw,
         "is_vfr": is_vfr,
         "frame_count": frame_count,
+        "audio_start_sec": float(a_stream["start_time"]) if a_stream and a_stream.get("start_time") not in (None,"N/A") else None,
+        "audio_duration_sec": float(a_stream["duration"]) if a_stream and a_stream.get("duration") not in (None,"N/A") else None,
         "start_pts_sec": start_pts_sec,
         "source_timecode": source_timecode,
         "video_codec": v_stream.get("codec_name") if v_stream else None,
@@ -658,8 +690,9 @@ def list_projects(include_jianying_drafts: bool = True, drafts_dir: str | None =
             continue
 
     jianying_drafts: list[dict[str, Any]] = []
-    resolved_dir = detect_jianying_drafts_dir(drafts_dir)
+    resolved_dir = detect_jianying_drafts_dir(drafts_dir) if include_jianying_drafts else None
     if include_jianying_drafts and resolved_dir and resolved_dir.exists():
+        from .sync_guard import _is_plain_json_draft
         for d in sorted(
             (x for x in resolved_dir.iterdir() if x.is_dir()),
             key=lambda x: x.stat().st_mtime,
@@ -667,8 +700,7 @@ def list_projects(include_jianying_drafts: bool = True, drafts_dir: str | None =
         )[:100]:
             dc = d / "draft_content.json"
             if dc.is_file():
-                head = dc.read_bytes()[:8].lstrip()
-                fmt = "plain_json" if head.startswith(b"{") else "encrypted_by_jianying"
+                fmt = "plain_json" if _is_plain_json_draft(d) else "encrypted_by_jianying"
             else:
                 fmt = "no_draft_content"
             jianying_drafts.append(
@@ -696,6 +728,8 @@ def create_project(
     overwrite: bool = False,
     auto_sync_jianying: bool = True,
 ) -> dict[str, Any]:
+    if any(type(v) is not int or v <= 0 for v in (width,height)):
+        raise ValueError("工程宽高必须是正整数")
     clean_name = _sanitize_name(name)
     project_id = clean_name
     path = _project_file(project_id)
@@ -703,6 +737,8 @@ def create_project(
         raise FileExistsError(f"托管项目已存在: {project_id}（如需覆盖请传 overwrite=True）")
 
     fps_frac = timecode.fps_to_fraction(fps)
+    if not 1 <= fps_frac <= 240:
+        raise ValueError("工程帧率必须在 1–240 之间")
     fps_val: int | float = int(fps_frac) if fps_frac.denominator == 1 else round(float(fps_frac), 6)
     fps_rat = timecode.format_fps_rational(fps_frac)
 
@@ -815,6 +851,8 @@ def add_video_clip(
     track_name = tracks.choose("video",track_name,role)
     project = load_project(project_id)
     meta = inspect_media(file_path)
+    if meta["media_type"] not in ("video", "image"):
+        raise ValueError(f"画面轨仅支持视频或图片素材，当前文件类型为 {meta['media_type']}: {file_path}")
     proj_fps = timecode.project_fps_fraction(project)
 
     if start_frame is not None:
@@ -943,6 +981,8 @@ def add_audio_clip(
     track_name = tracks.choose("audio",track_name,role,file_path)
     project = load_project(project_id)
     meta = inspect_media(file_path)
+    if meta["media_type"] == "image" or not meta.get("has_audio", meta["media_type"] == "audio"):
+        raise ValueError(f"音频轨需要包含音轨的音频或视频素材: {file_path}")
     proj_fps = timecode.project_fps_fraction(project)
 
     if start_frame is not None:
@@ -1196,8 +1236,9 @@ def _parse_srt_time(ts: str) -> float:
     m = re.match(r"(\d+):(\d+):(\d+)[,.](\d+)", ts.strip())
     if not m:
         raise ValueError(f"无法解析 SRT 时间戳: {ts}")
-    h, mi, s, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-    return round(h * 3600 + mi * 60 + s + ms / 1000.0, 4)
+    h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    frac = float("0." + m.group(4))
+    return round(h * 3600 + mi * 60 + s + frac, 4)
 
 
 def import_srt(
@@ -1232,13 +1273,14 @@ def import_srt(
             st = _parse_srt_time(start_str) + float(time_offset_sec)
             et = _parse_srt_time(end_str) + float(time_offset_sec)
             txt = "\n".join(lines[time_line_idx + 1 :])
-            if et <= st or not txt:
+            if et <= 0 or et <= st or not txt:
                 continue
+            clamped_st = max(0.0, st)
             node = add_text_clip(
                 project_id=project_id,
                 text=txt,
-                start_sec=max(0.0, st),
-                duration_sec=round(et - st, 4),
+                start_sec=clamped_st,
+                duration_sec=round(et - clamped_st, 4),
                 track_name=track_name,
                 font_name=font_name,
                 font_size=font_size,
@@ -1325,10 +1367,12 @@ def validate_visual(n):
         if _resolve_enum(draft.MaskType,mask["type"])==draft.MaskType.矩形:
             allowed.update(["rect_width","round_corner"])
         if set(mask)-allowed:raise ValueError("此蒙版不支持 "+str(set(mask)-allowed))
+        for field in ("center_x","center_y","rotation"):
+            if field in mask and not math.isfinite(float(mask[field])):raise ValueError(field+" 必须为有限数值")
         for field in ("feather","round_corner"):
-            if field in mask and not 0<=float(mask[field])<=100:raise ValueError(field+" 应在 0 至 100")
+            if field in mask and (not math.isfinite(float(mask[field])) or not 0<=float(mask[field])<=100):raise ValueError(field+" 应在 0 至 100")
         for field in ("size","rect_width"):
-            if field in mask and not float(mask[field])>0:raise ValueError(field+" 应为正数")
+            if field in mask and (not math.isfinite(float(mask[field])) or not float(mask[field])>0):raise ValueError(field+" 应为正数")
     kfs = n.get("keyframes")
     if kfs is not None:
         if not isinstance(kfs, list):
@@ -1353,32 +1397,102 @@ def validate_visual(n):
 _TIMING_LOCKED_KEYS = {
     "start_sec", "duration_sec", "source_start_sec",
     "start_frame", "duration_frames", "source_start_frame",
-    "source_start_us", "speed", "speed_curve",
+    "source_start_us", "source_fps_rational", "speed", "speed_curve",
 }
 
 
-def normalize_patch(node,patch):
+def _normalize_timing_patch(node, result, project):
+    if not result.keys() & _TIMING_LOCKED_KEYS:
+        return
+    for key in ("start_frame","duration_frames","source_start_frame","source_start_us"):
+        v = result.get(key)
+        if v is not None and (type(v) is not int or v < int(key == "duration_frames")):
+            raise ValueError(f"{key} 必须是范围内的整数")
+    for key in ("start_sec","duration_sec","source_start_sec","speed"):
+        if key in result and (type(result[key]) not in (int,float) or not math.isfinite(result[key])):
+            raise ValueError(f"{key} 必须是有限数值")
+    fps = timecode.project_fps_fraction(project) if project else None
+    def set_sec(k, value):
+        if k in result and timecode.sec_to_us(result[k]) != timecode.sec_to_us(value):
+            raise ValueError(k+" 与指定帧号或微秒时间不一致")
+        result[k] = round(value,9)
+
+    for fk,sk in (("start_frame","start_sec"),("duration_frames","duration_sec")):
+        if result.get(fk) is not None:
+            if fps is None:
+                raise ValueError("按帧修改需要工程时基")
+            set_sec(sk, timecode.frame_to_sec(result[fk],fps))
+        elif sk in result and node.get(fk) is not None:
+            result[fk] = None
+    src_keys = {"source_start_frame","source_start_us","source_start_sec","source_fps_rational"}
+    if node["track_type"] not in ("audio","video") or node.get("media_type") == "image":
+        if result.keys() & src_keys:
+            raise ValueError("仅音视频支持修改源入点")
+        return
+    if "source_fps_rational" in result and result.get("source_start_frame") is None:
+        raise ValueError("源帧率由素材决定，请传源入点帧")
+    frame = result.get("source_start_frame")
+    if frame is not None:
+        if fps is None:
+            raise ValueError("按帧修改需要工程时基")
+        if node["track_type"] == "video":
+            probe = get_ffprobe_path()
+            if not probe:
+                raise RuntimeError("缺少 ffprobe，无法定位源帧")
+            pts = timecode.resolve_source_frame_pts(result.get("file_path") or node["file_path"],frame,probe)
+            source_sec, source_us = pts["pts_sec"], pts["pts_us"]
+            if result.get("source_fps_rational") and result["source_fps_rational"] != pts.get("fps_rational"):
+                raise ValueError("源帧率与实际素材不一致")
+            result["source_fps_rational"] = pts.get("fps_rational")
+        else:
+            source_sec, source_us = timecode.frame_to_sec(frame,fps), timecode.frame_to_us(frame,fps)
+            if "source_fps_rational" in result:
+                result["source_fps_rational"] = timecode.format_fps_rational(fps)
+        if result.get("source_start_us") not in (None,source_us):
+            raise ValueError("源帧号与微秒入点不一致")
+        result["source_start_us"] = source_us
+        set_sec("source_start_sec",source_sec)
+    elif result.get("source_start_us") is not None or "source_start_sec" in result:
+        if node.get("source_start_frame") is not None:
+            result["source_start_frame"] = None
+        if result.get("source_start_us") is not None:
+            set_sec("source_start_sec",result["source_start_us"]/1_000_000)
+        elif node.get("source_start_us") is not None:
+            result["source_start_us"] = None
+    if result.keys() & (src_keys | {"duration_sec","speed"}) and not node.get("speed_curve"):
+        values = {**node,**result}
+        maximum = inspect_media(values["file_path"]).get("duration_sec")
+        end = values.get("source_start_sec",0) + values["duration_sec"] * values.get("speed",1)
+        if maximum and end > maximum + .005:
+            raise ValueError("源素材尾部越界")
+
+
+def normalize_patch(node,patch,project=None):
     result=dict(patch)
-    if node.get("locked_frames") and (set(result) & _TIMING_LOCKED_KEYS) and result.get("locked_frames") is not False:
-        raise ValueError(f"节点 {node.get('node_id')} 已锁定帧(locked_frames=True)，禁止静默更改时间/切点，请先显式解锁(locked_frames=False)")
+    node_work=dict(node)
+    if node_work.get("locked_frames") and (set(result) & _TIMING_LOCKED_KEYS) and result.get("locked_frames") is not False:
+        raise ValueError(f"节点 {node_work.get('node_id')} 已锁定帧(locked_frames=True)，禁止静默更改时间/切点，请先显式解锁(locked_frames=False)")
+    if "locked_frames" in result and type(result["locked_frames"]) is not bool:
+        raise ValueError("locked_frames 必须是布尔值")
+    _normalize_timing_patch(node_work,result,project)
     if "file_path" in result and result["file_path"]:
         _reject_forbidden_timeline_media(str(result["file_path"]))
     for k in ("start_frame", "duration_frames", "locked_frames"):
         if k in result:
-            node.setdefault(k, None)
-    if node["track_type"] in ("video", "audio"):
+            node_work.setdefault(k, None)
+    if node_work["track_type"] in ("video", "audio"):
         for k in ("source_start_frame", "source_start_us", "source_fps_rational", "speed_curve"):
             if k in result:
-                node.setdefault(k, None)
-    if node["track_type"]=="video":
-        node.setdefault("color_adjust",None)
-        node.setdefault("keyframes",[])
+                node_work.setdefault(k, None)
+    if node_work["track_type"]=="video":
+        node_work.setdefault("color_adjust",None)
+        node_work.setdefault("keyframes",[])
         for k in ("color_intent", "color_advanced"):
             if k in result:
-                node.setdefault(k, None)
+                node_work.setdefault(k, None)
         if "color_adjust" in result:
             result["color_adjust"]=presets.normalize_color_adjust(result["color_adjust"])
-    if node["track_type"]=="text":
+    if node_work["track_type"]=="text":
         for k, dval in (
             ("flower", None),
             ("bubble", None),
@@ -1393,7 +1507,7 @@ def normalize_patch(node,patch):
             ("caption_animation",None),
         ):
             if k in result or k in ("flower","bubble","preset","max_line_width","letter_spacing","line_spacing","alpha","keyframes"):
-                node.setdefault(k, dval)
+                node_work.setdefault(k, dval)
         for field in ("flower","bubble"):
             if field in result:
                 result[field]=catalog.resolve(field,result[field])
@@ -1402,9 +1516,18 @@ def normalize_patch(node,patch):
             for sk, sv in ps.items():
                 if sk not in result:
                     result[sk] = dict(sv) if isinstance(sv, dict) else sv
-    if set(result)-node.keys() or set(result)&{"node_id","track_type"}:
+    if set(result)-node_work.keys() or set(result)&{"node_id","track_type"}:
         raise ValueError("不能修改未知字段、节点编号或类型")
-    validate_visual({**node,**result})
+    merged = {**node_work, **result}
+    _validate_timing(
+        float(merged.get("start_sec", 0.0)),
+        float(merged.get("duration_sec", 1.0)),
+        float(merged.get("source_start_sec", 0.0)),
+        float(merged.get("speed", 1.0)),
+    )
+    validate_visual(merged)
+    for k, v in node_work.items():
+        node.setdefault(k, v)
     return result
 
 
@@ -1418,10 +1541,20 @@ def nudge_clip_frames(
 ) -> dict[str, Any]:
     """按帧精确微调片段时间线起帧、源入点帧或帧长（支持 ±1/±3/±5 帧，校验首尾边界与锁定帧保护）。"""
     project = load_project(project_id)
-    proj_fps = timecode.project_fps_fraction(project)
     node = next((n for n in project["nodes"] if n["node_id"] == node_id), None)
     if not node:
         raise KeyError(f"未找到节点: {node_id}")
+    _nudge_node(project, node, delta_start_frames, delta_source_start_frames, delta_duration_frames, unlock_override)
+    save_project(project)
+    return dict(revision=revision(project), **{k:node.get(k) for k in (
+        "node_id","start_frame","duration_frames","source_start_frame","start_sec","duration_sec","source_start_sec")})
+
+
+def _nudge_node(project, node, delta_start_frames, delta_source_start_frames, delta_duration_frames, unlock_override):
+    node_id = node["node_id"]
+    proj_fps = timecode.project_fps_fraction(project)
+    if any(type(v) is not int for v in (delta_start_frames,delta_source_start_frames,delta_duration_frames)):
+        raise ValueError("帧偏移必须是整数")
     if node.get("locked_frames") and not unlock_override:
         raise ValueError(f"节点 {node_id} 已锁定帧(locked_frames=True)，禁止静默移动；如需修改请传 unlock_override=True")
 
@@ -1439,72 +1572,32 @@ def nudge_clip_frames(
     if new_df <= 0:
         raise ValueError(f"片段帧长必须大于 0（调整后为 {new_df}）")
 
-    new_start_sec = round(timecode.frame_to_sec(new_sf, proj_fps), 9)
-    new_dur_sec = round(timecode.frame_to_sec(new_df, proj_fps), 9)
-    # Never round unrelated axes when nudging a hand-edited subframe time.
+    patch = {}
     if delta_start_frames:
-        node["start_frame"] = new_sf
-        node["start_sec"] = new_start_sec
+        patch["start_frame"] = new_sf
     if delta_duration_frames:
-        node["duration_frames"] = new_df
-        node["duration_sec"] = new_dur_sec
-    else:
-        new_dur_sec=node["duration_sec"]
-
-    if delta_source_start_frames != 0:
-        if node["track_type"] in ("video", "audio") and node.get("media_type") != "image":
-            ffprobe = get_ffprobe_path()
-            if node["track_type"] == "video" and ffprobe:
-                tinfo = timecode.probe_video_timing(node["file_path"], ffprobe, include_packet_pts=True)
-                cur_src_f = node.get("source_start_frame")
-                if cur_src_f is None:
-                    cur_src_f = timecode.resolve_source_pts_to_frame(node["file_path"], float(node.get("source_start_sec", 0.0)), ffprobe)["source_frame"]
-                new_src_f = int(cur_src_f) + int(delta_source_start_frames)
-                if new_src_f < 0:
-                    raise ValueError(f"源起帧不能小于 0（调整后为 {new_src_f}）")
-                pts_info = timecode.resolve_source_frame_pts(node["file_path"], new_src_f, ffprobe)
-                src_need_end = float(pts_info["pts_sec"]) + new_dur_sec * float(node.get("speed", 1.0))
-                meta = inspect_media(node["file_path"])
-                if meta.get("duration_sec") and src_need_end > float(meta["duration_sec"]) + 0.005:
-                    raise ValueError(f"源素材尾部越界：需要到 {src_need_end:.4f}s，原片仅 {meta['duration_sec']:.4f}s")
-                node["source_start_frame"] = new_src_f
-                node["source_start_sec"] = round(float(pts_info["pts_sec"]), 9)
-                node["source_start_us"] = int(pts_info["pts_us"])
-                node["source_fps_rational"] = pts_info.get("fps_rational") or tinfo.get("fps_rational")
+        patch["duration_frames"] = new_df
+    if delta_source_start_frames:
+        if node["track_type"] not in ("video","audio") or node.get("media_type") == "image":
+            raise ValueError("仅音视频支持源帧微调")
+        f = node.get("source_start_frame")
+        if f is None:
+            sec = float(node.get("source_start_sec",0))
+            if node["track_type"] == "video":
+                f = timecode.resolve_source_pts_to_frame(node["file_path"],sec,get_ffprobe_path())["source_frame"]
             else:
-                cur_src_f = node.get("source_start_frame")
-                if cur_src_f is None:
-                    cur_src_f = timecode.sec_to_frame(float(node.get("source_start_sec", 0.0)), proj_fps, mode="nearest")
-                new_src_f = int(cur_src_f) + int(delta_source_start_frames)
-                if new_src_f < 0:
-                    raise ValueError(f"源起帧不能小于 0（调整后为 {new_src_f}）")
-                node["source_start_frame"] = new_src_f
-                node["source_start_sec"] = round(timecode.frame_to_sec(new_src_f, proj_fps), 9)
-                node["source_start_us"] = timecode.frame_to_us(new_src_f, proj_fps)
-
-    if delta_duration_frames and node["track_type"] in ("video","audio") and node.get("media_type")!="image":
-        end=float(node.get("source_start_sec",0))+new_dur_sec*float(node.get("speed",1))
-        maximum=inspect_media(node["file_path"]).get("duration_sec")
-        if maximum and end>float(maximum)+.005:raise ValueError("源素材尾部越界")
+                f = timecode.sec_to_frame(sec,proj_fps)
+        patch["source_start_frame"] = int(f)+delta_source_start_frames
+    _normalize_timing_patch(node,patch,project)
+    node.update(patch)
     validate_visual(node)
-    save_project(project)
-    return {
-        "node_id": node_id,
-        "start_frame": node.get("start_frame"),
-        "duration_frames": node.get("duration_frames"),
-        "source_start_frame": node.get("source_start_frame"),
-        "start_sec": node["start_sec"],
-        "duration_sec": node["duration_sec"],
-        "source_start_sec": node.get("source_start_sec"),
-        "revision": revision(project),
-    }
 
 
 def update_node(project_id: str, node_id: str, patch: dict[str, Any]) -> dict[str, Any]:
     project = load_project(project_id)
     for n in project["nodes"]:
         if n["node_id"] == node_id:
-            for k, v in normalize_patch(n,patch).items():
+            for k, v in normalize_patch(n,patch,project).items():
                 if k in {"node_id", "track_type"}:
                     continue
                 n[k] = v
@@ -1713,33 +1806,26 @@ def export_video(
         raise ValueError("当前工程没有任何视频/图片片段，无法导出视频")
 
     main_track = video_nodes[0]["track_name"]
-    main_clips = sorted(
-        [n for n in video_nodes if n["track_name"] == main_track],
-        key=lambda x: (
-            int(x["start_frame"]) if x.get("start_frame") is not None else timecode.sec_to_frame(float(x["start_sec"]), out_fps_frac, mode="nearest"),
-            float(x["start_sec"]),
-        ),
-    )
+    project_rate = timecode.project_fps_fraction(project)
 
-    # 以有理数帧计算总帧数，彻底杜绝毫秒截断与 overlay 边界重影
     def _clip_tl_frames(n: dict[str, Any]) -> tuple[int, int]:
-        sf = int(n["start_frame"]) if n.get("start_frame") is not None else timecode.sec_to_frame(float(n["start_sec"]), out_fps_frac, mode="nearest")
-        if n.get("duration_frames") is not None:
-            df = int(n["duration_frames"])
-        else:
-            ef = timecode.sec_to_frame(float(n["start_sec"]) + float(n["duration_sec"]), out_fps_frac, mode="nearest")
-            df = max(1, ef - sf)
-        return sf, df
+        # Timeline frame numbers are never output frame numbers when FPS is overridden.
+        left, right = timecode.node_interval(n,project_rate)
+        sf = timecode.sec_to_frame(left,out_fps_frac)
+        ef = timecode.sec_to_frame(right,out_fps_frac)
+        if ef <= sf:
+            raise ValueError(f"片段 {n['node_id']} 在目标帧率下不足一帧，请调整帧率或片长")
+        return sf, ef-sf
+
+    main_clips = sorted((n for n in video_nodes if n["track_name"] == main_track),
+                        key=lambda n:_clip_tl_frames(n)[0])
 
     video_end_frames = 0
     for n in main_clips:
         sf, df = _clip_tl_frames(n)
         video_end_frames = max(video_end_frames, sf + df)
 
-    audio_end_sec = max(
-        [float(n["start_sec"]) + float(n["duration_sec"]) for n in audio_nodes],
-        default=0.0,
-    )
+    audio_end_sec = max((timecode.node_interval(n,project_rate)[1] for n in audio_nodes), default=0)
     audio_end_frames = timecode.sec_to_frame(audio_end_sec, out_fps_frac, mode="ceil") if audio_end_sec > 0 else 0
     total_frames = max(1, video_end_frames, audio_end_frames)
     total_dur = float(Fraction(total_frames, 1) / out_fps_frac)
@@ -1771,12 +1857,7 @@ def export_video(
             _append_black_gap(sf - cursor_frame)
             cursor_frame = sf
         elif sf < cursor_frame:
-            # 防御性处理微小浮点重叠
-            trim_overlap = cursor_frame - sf
-            if trim_overlap >= df:
-                continue
-            df -= trim_overlap
-            sf = cursor_frame
+            raise ValueError(f"主轨片段 {n['node_id']} 与前段重叠 {cursor_frame - sf} 帧，禁止静默截断")
 
         st_exact = float(Fraction(sf, 1) / out_fps_frac)
         dur_exact = float(Fraction(df, 1) / out_fps_frac)
@@ -1869,7 +1950,7 @@ def export_video(
                 filter_parts.append(
                     f"[{idx}:a]atrim=start={a_src_s:.6f}:duration={a_src_d:.6f},"
                     f"{tempo},atrim=duration={dur_exact:.6f},volume={vol:.4f},"
-                    f"aresample=48000,adelay={delay_samples}S:all=1[{a_lbl}]"
+                    f"aresample=48000,adelay={delay_samples}S:all=1,asetpts=N/SR/TB[{a_lbl}]"
                 )
                 audio_labels.append(f"[{a_lbl}]")
 
@@ -1882,7 +1963,10 @@ def export_video(
     if len(v_seg_labels) == 1:
         cur_v = v_seg_labels[0].strip("[]")
     else:
-        filter_parts.append(f"{''.join(v_seg_labels)}concat=n={len(v_seg_labels)}:v=1:a=0[vout]")
+        # concat cannot infer duration from a one-frame segment. Rebuild timestamps
+        # from the exact frame sequence, not from per-segment observed PTS.
+        filter_parts.append(f"{''.join(v_seg_labels)}concat=n={len(v_seg_labels)}:v=1:a=0,"
+                            f"settb=expr={out_fps_frac.denominator}/{out_fps_frac.numerator},setpts=N[vout]")
         cur_v = "vout"
 
     for n in audio_nodes:
@@ -1907,7 +1991,7 @@ def export_video(
             af.append(f"afade=t=in:st=0:d={fi:.4f}")
         if fo > 0 and dur > fo:
             af.append(f"afade=t=out:st={dur - fo:.4f}:d={fo:.4f}")
-        af.extend(["aresample=48000", f"adelay={delay_samples}S:all=1"])
+        af.extend(["aresample=48000", f"adelay={delay_samples}S:all=1", "asetpts=N/SR/TB"])
         filter_parts.append(f"[{idx}:a]{','.join(af)}[{a_lbl}]")
         audio_labels.append(f"[{a_lbl}]")
         idx += 1
@@ -1916,7 +2000,7 @@ def export_video(
     if audio_labels:
         filter_parts.append(
             f"{''.join(audio_labels)}amix=inputs={len(audio_labels)}:duration=longest:normalize=0,"
-            f"atrim=duration={total_dur:.6f}[aout]"
+            f"apad=whole_len={round(total_dur*48000)},atrim=end_sample={round(total_dur*48000)},asetpts=N/SR/TB[aout]"
         )
         cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", f"[{cur_v}]", "-map", "[aout]"])
     else:
@@ -1925,7 +2009,6 @@ def export_video(
     cmd.extend([
         "-r", out_fps_str,
         "-fps_mode", "cfr",
-        "-frames:v", str(total_frames),
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20",
     ])
     if audio_labels:
@@ -1938,6 +2021,11 @@ def export_video(
             raise RuntimeError(f"FFmpeg 导出失败: {proc.stderr[-1500:]}")
         meta = inspect_media(str(staged))
         checks = check_specs(meta, out_w, out_h, out_fps_float, total_dur, bool(audio_labels))
+        if meta.get("frame_count") != total_frames:
+            checks.append(f"期望 {total_frames} 帧，实际 {meta.get('frame_count')} 帧")
+        if audio_labels and (abs(meta.get("audio_start_sec") or 0) > .05
+                             or abs((meta.get("audio_duration_sec") or 0)-total_dur) > .05):
+            checks.append("混音轨起点或时长异常")
         if checks:
             raise RuntimeError("代理核验异常 " + ", ".join(checks))
         out_path = _publish(staged, out_path)
@@ -1948,6 +2036,7 @@ def export_video(
         "kind": "ffmpeg_proxy",
         "revision": revision(project),
         "actual_duration_sec": meta["duration_sec"],
+        "actual_frames": meta["frame_count"],
         "expected_frames": total_frames,
         "omitted_nodes": [n["node_id"] for n in project["nodes"] if n["track_type"] in ("text","sticker") or (n["track_type"] == "video" and n["track_name"] != main_track)],
         "rendering_fidelity": fidelity,
@@ -1959,6 +2048,34 @@ def export_video(
         "fps_rational": out_fps_str,
         "note": fidelity["preview_limitations"],
     }
+
+
+def _check_preview_revision(project, synced):
+    from . import sync_guard
+    pid = project["project_id"]
+    rev = revision(project)
+    info = sync_guard.preview_draft_sync(pid)
+    baseline = sync_guard.load_sync_baseline(pid)
+    if (not baseline or info.get("project_revision") != rev or baseline.get("project_revision") != rev
+            or info.get("conflicts") or info.get("missing_source_baselines")
+            or info.get("agent_changes") or info.get("user_changes")
+            or info.get("user_draft_modified") or not info.get("expected_draft_hash")
+            or Path(info["draft_path"]).resolve()!=Path(synced).resolve()):
+        raise ValueError("草稿与当前工程版本未确认一致，请先预览并核对同步")
+    return info
+
+
+def _verify_preview_revision(project, synced, info):
+    from . import sync_guard
+    if info.get("draft_format") == "plain_json":
+        after = sync_guard._draft_content_hash(Path(synced))
+    else:
+        from .native_text import fingerprint
+        after = fingerprint(Path(synced))
+    latest = load_project(project["project_id"])
+    if (after != info["expected_draft_hash"] or revision(latest) != revision(project)
+            or latest.get("last_synced_draft") != str(synced)):
+        raise ValueError("预览期间工程或草稿已变化，请重新核对")
 
 
 def preview_frames(
@@ -1980,13 +2097,14 @@ def preview_frames(
     preview_dir = preview_dir / snapshot
     preview_dir.mkdir(parents=True, exist_ok=False)
 
+    fallback_reason = None
     # 当显式要求 lyra，或 auto 且本机已装剪映 12 并已同步过当前工程草稿时，尝试零积分原生 VE 渲染
     if renderer in ("auto", "lyra"):
         synced = project.get("last_synced_draft")
         if synced and Path(synced).is_dir():
             try:
                 from . import native_bridge
-
+                info = _check_preview_revision(project,synced)
                 if native_bridge.detect_jianying_installation().get("lyra_available"):
                     lyra_res = native_bridge.render_lyra_preview(
                         draft_name_or_path=str(synced),
@@ -1999,6 +2117,7 @@ def preview_frames(
                         output_dir=str(preview_dir),
                     )
                     if lyra_res.get("frames") or lyra_res.get("grid_image_path"):
+                        _verify_preview_revision(project,synced,info)
                         return {
                             "project_id": project_id,
                             "snapshot_id": snapshot,
@@ -2011,9 +2130,11 @@ def preview_frames(
                             "omitted_nodes": [],
                             "note": lyra_res.get("note", "由剪映 12 原生引擎离线渲染，含花字/特效/滤镜/转场。"),
                         }
-            except Exception:
+                raise ValueError("原生渲染不可用或未返回画面")
+            except Exception as exc:
                 if renderer == "lyra":
                     raise
+                fallback_reason = str(exc)
         elif renderer == "lyra":
             raise ValueError("renderer='lyra' 需要先对工程执行 sync_to_jianying 同步到剪映草稿箱")
 
@@ -2069,6 +2190,7 @@ def preview_frames(
         "revision": exp["revision"],
         "renderer": "ffmpeg_proxy",
         "proxy_video": proxy_mp4,
+        "native_fallback_reason": fallback_reason,
         "frames": frames,
         "grid_image_path": grid_path,
         "grid_meta": grid_meta,
@@ -2102,11 +2224,13 @@ def _apply_v32_draft_extensions(dc_path: Path, project: dict[str, Any], seg_meta
             if not words:
                 words=[dict(text=c,start_sec=n["start_sec"]+i*n["duration_sec"]/len(text),
                     end_sec=n["start_sec"]+(i+1)*n["duration_sec"]/len(text)) for i,c in enumerate(text)]
+            dur_ms = max(1, round(n["duration_sec"] * 1000))
             starts=[round(1000*(w["start_sec"]-n["start_sec"])) for w in words]
             ends=[round(1000*(w["end_sec"]-n["start_sec"])) for w in words]
-            if any(a<0 or b<=a or b>round(n["duration_sec"]*1000) for a,b in zip(starts,ends)):
+            adj_ends = [a + 1 if (b == a and a >= 0 and a + 1 <= dur_ms and w["end_sec"] > w["start_sec"]) else b for a, b, w in zip(starts, ends, words)]
+            if any(a<0 or b<=a or b>dur_ms for a,b in zip(starts,adj_ends)):
                 raise ValueError("字时序超出字幕范围")
-            m["words"]=dict(start_time=starts,end_time=ends,text=[w["text"] for w in words])
+            m["words"]=dict(start_time=starts,end_time=adj_ends,text=[w["text"] for w in words])
         # 1. 原生可编辑文字局部字色/字号/加粗（styles 区间拆分）
         if n["track_type"] == "text" and n.get("style_ranges") and mat_id in texts_by_id:
             tmat = texts_by_id[mat_id]
@@ -2208,14 +2332,7 @@ def _compile(project, target_root, final_name, *, isolated_probe=False):
             continue
 
         # 帧级精确微秒换算（杜绝 0.4167 -> 416700us 量化偏差）
-        if n.get("start_frame") is not None:
-            tgt_start_us = timecode.frame_to_us(int(n["start_frame"]), proj_fps_frac)
-        else:
-            tgt_start_us = int(round(float(n["start_sec"]) * 1_000_000))
-        if n.get("duration_frames") is not None:
-            tgt_dur_us = timecode.frame_to_us(int(n["duration_frames"]), proj_fps_frac)
-        else:
-            tgt_dur_us = int(round(float(n["duration_sec"]) * 1_000_000))
+        tgt_start_us, tgt_dur_us = timecode.target_us(n,proj_fps_frac)
         target_tr = draft.Timerange(tgt_start_us, max(1, tgt_dur_us))
 
         if t_type=="sticker":
@@ -2255,6 +2372,7 @@ def _compile(project, target_root, final_name, *, isolated_probe=False):
             )
 
             # 转场
+            seg.target_timerange.duration = tgt_dur_us
             if n.get("transition_name"):
                 tr_enum = _resolve_enum(draft.TransitionType, n["transition_name"])
                 if tr_enum:
@@ -2309,8 +2427,8 @@ def _compile(project, target_root, final_name, *, isolated_probe=False):
                         rotation=float(mk.get("rotation", 0.0)),
                         feather=float(mk.get("feather", 0.0)),
                         invert=bool(mk.get("invert", False)),
-                        rect_width=mk.get("rect_width"),
-                        round_corner=mk.get("round_corner"),
+                        rect_width=float(mk["rect_width"]) if mk.get("rect_width") is not None else None,
+                        round_corner=float(mk["round_corner"]) if mk.get("round_corner") is not None else None,
                     )
                 else:
                     warnings.append(f"节点 {n['node_id']} 未匹配到蒙版 '{mk.get('type')}'")
@@ -2375,6 +2493,7 @@ def _compile(project, target_root, final_name, *, isolated_probe=False):
                 speed=spd,
                 volume=float(n.get("volume", 1.0)),
             )
+            seg.target_timerange.duration = tgt_dur_us
             fi = float(n.get("fade_in_sec", 0.0))
             fo = float(n.get("fade_out_sec", 0.0))
             if fi > 0 or fo > 0:
@@ -2509,6 +2628,8 @@ def _compile(project, target_root, final_name, *, isolated_probe=False):
     # The bundled blank templates have constant IDs. Only allocate identities for new drafts.
     timeline=json.loads(dc_file.read_bytes())
     timeline["id"]=str(uuid.uuid4()).upper()
+    if proj_fps_frac.denominator != 1:
+        timeline["fps"] = float(proj_fps_frac)
     dc_file.write_text(json.dumps(timeline,ensure_ascii=False,allow_nan=False),"utf8")
     meta_file=dc_file.with_name("draft_meta_info.json")
     metadata=json.loads(meta_file.read_bytes())
@@ -2701,6 +2822,8 @@ def analyze_clip_quality(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0 and trf.is_file():
                 frames = _parse_trf1_frames(trf.read_bytes())

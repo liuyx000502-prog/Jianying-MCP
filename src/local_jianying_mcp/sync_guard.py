@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -41,7 +44,6 @@ def _draft_content_hash(draft_path: Path) -> str:
     if not dc.is_file():
         return "missing"
     raw = dc.read_bytes()
-    import hashlib
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -49,7 +51,10 @@ def _is_plain_json_draft(draft_path: Path) -> bool:
     dc = draft_path / "draft_content.json"
     if not dc.is_file():
         return False
-    head = dc.read_bytes()[:16].lstrip()
+    with dc.open("rb") as f:
+        head = f.read(4096).removeprefix(b"\xef\xbb\xbf").lstrip()
+        while not head and (block := f.read(4096)):
+            head = block.lstrip()
     return head.startswith(b"{")
 
 
@@ -118,14 +123,13 @@ def _canonicalize_plain_draft(draft_content: dict[str, Any], node_map: list[dict
                 seg_by_id[sid] = entry
         if has_known:
             managed_track_ids.add(t_id)
-        elif t_type not in ("video", "audio", "text") or not node_map:
-            if t_type not in ("video", "audio", "text") or (node_map and not has_known):
-                unknown_tracks.append({
-                    "track_id": t_id,
-                    "type": t_type,
-                    "name": tr.get("name"),
-                    "segment_count": len(segs),
-                })
+        elif t_type not in ("video", "audio", "text") or (node_map and not has_known):
+            unknown_tracks.append({
+                "track_id": t_id,
+                "type": t_type,
+                "name": tr.get("name"),
+                "segment_count": len(segs),
+            })
 
     return {
         "segments_by_id": seg_by_id,
@@ -250,15 +254,7 @@ def load_sync_baseline(project_id: str) -> dict[str, Any] | None:
 def _node_timing_us(node: dict[str, Any], project: dict[str, Any]) -> tuple[int, int, int | None, int | None]:
     from . import timecode
     fps_frac = timecode.project_fps_fraction(project)
-    if node.get("start_frame") is not None:
-        st_us = timecode.frame_to_us(int(node["start_frame"]), fps_frac)
-    else:
-        st_us = int(round(float(node["start_sec"]) * 1_000_000))
-    if node.get("duration_frames") is not None:
-        dur_us = timecode.frame_to_us(int(node["duration_frames"]), fps_frac)
-    else:
-        dur_us = int(round(float(node["duration_sec"]) * 1_000_000))
-
+    st_us, dur_us = timecode.target_us(node,fps_frac)
     if node["track_type"] in ("video", "audio") and node.get("media_type") != "image":
         spd = float(node.get("speed", 1.0))
         if node.get("source_start_us") is not None:
@@ -408,6 +404,10 @@ def preview_draft_sync(project_id: str, draft_path: str | None = None) -> dict[s
         or Path(project["last_synced_draft"]).resolve()!=resolved_draft.resolve()):
         raise ValueError("工程与追踪草稿不一致，停止同步")
     cur_hash = _draft_content_hash(resolved_draft)
+    if cur_hash == "missing":
+        return dict(project_id=project_id, project_revision=rev, draft_path=str(resolved_draft),
+                    sync_mode="blocked",can_auto_merge=False,conflicts=[dict(reason="missing_draft_content")],
+                    recommended_strategy="review_mapping",user_changes=[],agent_changes=[])
     if not _is_plain_json_draft(resolved_draft):
         from . import native_text as nt
         cur_hash=nt.fingerprint(resolved_draft)
@@ -434,7 +434,7 @@ def preview_draft_sync(project_id: str, draft_path: str | None = None) -> dict[s
             return dict(result,sync_mode="native_blocked",recommended_strategy="review_mapping",
                         conflicts=[dict(type="native_edit_blocked",message=str(exc))])
 
-    dc = json.loads((resolved_draft / "draft_content.json").read_text(encoding="utf-8"))
+    dc = json.loads((resolved_draft / "draft_content.json").read_bytes())
     if baseline.get("native_timeline_id") and dc.get("id")!=baseline["native_timeline_id"]:
         raise ValueError("明文时间线 ID 与基线不符")
     node_map = baseline.get("node_segment_map") or []
@@ -460,6 +460,15 @@ def preview_draft_sync(project_id: str, draft_path: str | None = None) -> dict[s
     from collections import Counter
     segment_counts=Counter(seg.get("id") for tr in dc.get("tracks",[]) for seg in tr.get("segments",[]))
     text_counts=Counter(m.get("id") for m in dc.get("materials",{}).get("texts",[]))
+    materials = dc.get("materials", {})
+    media_counts = {kind:Counter(m.get("id") for m in materials.get(kind+"s",[])) for kind in ("audio","video")}
+    mapped_ids = [m.get("node_id") for m in node_map]
+    mapped_segments = [m.get("segment_id") for m in node_map]
+    if (set(mapped_ids)!=set(base_nodes_by_id) or len(set(mapped_ids))!=len(mapped_ids)
+        or len(set(mapped_segments))!=len(mapped_segments)
+        or len(base_nodes_by_id)!=len(baseline.get("baseline_project_nodes") or [])
+        or len(cur_nodes_by_id)!=len(project["nodes"])):
+        conflicts.append(dict(reason="ambiguous_node_map"))
     mapped_node_ids: set[str] = set()
     mapped_seg_ids: set[str] = set()
 
@@ -480,10 +489,24 @@ def preview_draft_sync(project_id: str, draft_path: str | None = None) -> dict[s
             problem=None
             if not sid or not b_seg or not c_seg:problem="missing_or_deleted_segment"
             elif segment_counts[sid]!=1:problem="duplicate_segment_id"
-            elif any(b_seg.get(k)!=c_seg.get(k) for k in ("track_type","material_id","file_path")):
+            elif (
+                b_seg.get("track_type") != c_seg.get("track_type")
+                or b_seg.get("material_id") != c_seg.get("material_id")
+                or (
+                    (b_seg.get("file_path") or c_seg.get("file_path"))
+                    and (
+                        not b_seg.get("file_path")
+                        or not c_seg.get("file_path")
+                        or os.path.normcase(os.path.normpath(str(b_seg.get("file_path"))))
+                        != os.path.normcase(os.path.normpath(str(c_seg.get("file_path"))))
+                    )
+                )
+            ):
                 problem="replaced_material_or_track"
             elif c_seg["track_type"]=="text" and text_counts[c_seg["material_id"]]!=1:
                 problem="missing_or_duplicate_text_material"
+            elif c_seg["track_type"] in media_counts and media_counts[c_seg["track_type"]][c_seg["material_id"]]!=1:
+                problem="missing_or_duplicate_media_material"
             if problem:
                 conflicts.append(dict(node_id=nid,segment_id=sid,conflict_fields=[problem],
                     reason="无法唯一对应手改片段；保留原稿，不自动恢复已删除的内容"))
@@ -562,7 +585,16 @@ def preview_draft_sync(project_id: str, draft_path: str | None = None) -> dict[s
         unsupported = sorted(set(ac["changes"]) - supported_merge_fields)
         if unsupported:
             conflicts.append({"node_id": ac["node_id"], "segment_id": ac.get("segment_id"), "conflict_fields": unsupported, "reason": "unsupported_agent_fields", "agent_changes": ac["changes"]})
+    if agent_changes:
+        conflicts.extend(_validate_merged_layout(dc,project,agent_changes))
     extra_top_keys = sorted(set(cur_canon["top_level_keys"]) - set(baseline.get("baseline_top_keys") or []))
+
+    branch_unsafe = any(
+        c.get("reason")
+        or not c.get("conflict_fields")
+        or set(c["conflict_fields"]) - {"timing_or_cut", "transform", "volume", "text_content_or_style"}
+        for c in conflicts
+    )
 
     return {
         "project_id": project_id,
@@ -582,8 +614,69 @@ def preview_draft_sync(project_id: str, draft_path: str | None = None) -> dict[s
         "track_changes": track_changes,
         "extra_top_keys_preserved": extra_top_keys,
         "can_auto_merge": not conflicts and not source_info["missing_source_baselines"],
-        "recommended_strategy":"confirm_sources" if source_info["missing_source_baselines"] and not conflicts else "review_mapping" if source_info["changed_sources"] or track_changes or any("无法唯一对应" in c.get("reason","") for c in conflicts) else ("merge" if not conflicts else "new_branch"),
+        "can_fork_managed": (bool(conflicts) and not user_changes and not source_info["missing_source_baselines"]
+                             and cur_hash == baseline["draft_content_hash"]
+                             and all(c.get("reason")=="unsupported_agent_fields" for c in conflicts)),
+        "recommended_strategy":"confirm_sources" if source_info["missing_source_baselines"] and not conflicts else "review_mapping" if source_info["changed_sources"] or track_changes or branch_unsafe else ("merge" if not conflicts else "new_branch"),
     }
+
+
+def _validate_merged_layout(dc, project, changes):
+    """Preflight operations against the actual track, including clips not managed by us."""
+    actions = {a["segment_id"]:a for a in changes if a.get("segment_id")}
+    nodes = {n["node_id"]:n for n in project["nodes"]}
+    texts = {m["id"]:m for m in dc.get("materials",{}).get("texts",[]) if m.get("id")}
+    problems = []
+    for track in dc["tracks"]:
+        segments = track.get("segments") or []
+        affected = [s for s in segments if s.get("id") in actions]
+        if not affected:
+            continue
+        if any(track.get(k) for k in ("lock","locked","is_locked")):
+            problems.append(dict(reason="locked_track",track_id=track.get("id")))
+            continue
+        spans = []
+        moved = False
+        for seg in segments:
+            sid = seg.get("id")
+            action = actions.get(sid)
+            target = seg.get("target_timerange") or {}
+            start, duration = target.get("start",0), target.get("duration",0)
+            if action:
+                fields = action["changes"]
+                if fields.get("deleted_by_agent"):
+                    continue
+                node = nodes[action["node_id"]]
+                if "text" in fields:
+                    mat = texts.get(seg.get("material_id"),{})
+                    try:
+                        content = json.loads(mat["content"])
+                        words = mat.get("words") or {}
+                        if (not isinstance(content,dict) or len(content.get("styles") or [])>1
+                                or words.get("text") or node.get("caption_animation") or node.get("word_timings")):
+                            raise ValueError
+                    except (KeyError,AttributeError,TypeError,ValueError):
+                        problems.append(dict(reason="complex_or_invalid_text",segment_id=sid))
+                if fields.keys() & {"start_sec","duration_sec","start_frame","duration_frames"}:
+                    moved = True
+                    st,du,_,_ = _node_timing_us(node,project)
+                    if fields.keys() & {"start_sec","start_frame"}:
+                        start = st
+                    if fields.keys() & {"duration_sec","duration_frames"} or _adjust_frame_span(node,fields,duration,du):
+                        duration = du
+            spans.append((start,start+duration,sid))
+        if moved:
+            spans.sort(key=lambda x:x[0])
+            for i,(a,b,sid) in enumerate(spans):
+                if a<0 or b<=a or (i and spans[i-1][1]>a):
+                    problems.append(dict(reason="invalid_or_overlapping_timing",track_id=track.get("id"),segment_id=sid))
+    return problems
+
+
+def _adjust_frame_span(node,fields,old,new):
+    # A frame-aligned clip shifted by a frame may need a 1us endpoint correction.
+    return (bool({"start_sec","start_frame"} & fields.keys()) and node.get("duration_frames") is not None
+            and abs(new-old)==1)
 
 
 def _apply_agent_changes_to_draft_in_place(
@@ -608,6 +701,8 @@ def _apply_agent_changes_to_draft_in_place(
 
     from collections import Counter
     refs=Counter(seg.get("material_id") for tr in merged_dc.get("tracks",[]) for seg in tr.get("segments",[]))
+    extra_counts = Counter(mid for tr in merged_dc.get("tracks",[]) for s in tr.get("segments",[])
+                           for mid in (s.get("extra_material_refs") or []))
     applied_ops: list[dict[str, Any]] = []
     user_touched_nodes = {c["node_id"]: c["changes"] for c in preview["user_changes"] if "node_id" in c}
 
@@ -632,7 +727,8 @@ def _apply_agent_changes_to_draft_in_place(
         # 仅写入 Agent 改动的字段，严禁覆盖用户改动的字段
         if any(k in chgs for k in ("start_sec", "duration_sec", "source_start_sec", "start_frame", "duration_frames", "source_start_frame", "source_start_us", "source_fps_rational", "speed")):
             st_us, dur_us, src_st_us, src_dur_us = _node_timing_us(node, project)
-            duration_changed = bool({"duration_sec","duration_frames"} & chgs.keys())
+            duration_changed = (bool({"duration_sec","duration_frames"} & chgs.keys()) or
+                                _adjust_frame_span(node,chgs,seg["target_timerange"]["duration"],dur_us))
             if {"start_sec","start_frame"} & chgs.keys():
                 seg["target_timerange"]["start"] = st_us
             if duration_changed:
@@ -643,7 +739,20 @@ def _apply_agent_changes_to_draft_in_place(
                 if duration_changed or "speed" in chgs:
                     seg.setdefault("source_timerange",{})["duration"] = src_dur_us
             if "speed" in chgs:
-                seg["speed"] = float(node.get("speed", 1.0))
+                new_speed = float(node.get("speed", 1.0))
+                seg["speed"] = new_speed
+                extras = seg.get("extra_material_refs") or []
+                speeds = [sm for sm in mats.get("speeds",[]) if sm.get("id") in extras]
+                if len(speeds)!=1 or speeds[0].get("curve_speed"):
+                    raise ValueError("速度素材缺失、重复或涉及曲线变速，停止写入")
+                sm = speeds[0]
+                if extra_counts[sm["id"]] > 1:
+                    old_id = sm["id"]
+                    sm = dict(copy.deepcopy(sm), id=str(uuid.uuid4()).upper())
+                    mats["speeds"].append(sm)
+                    seg["extra_material_refs"] = [sm["id"] if key==old_id else key for key in extras]
+                    applied_ops.append(dict(node_id=nid,action="detach_shared_speed"))
+                sm["speed"] = new_speed
             applied_ops.append({"node_id": nid, "action": "updated_timing", "target_timerange": seg["target_timerange"], "source_timerange": seg.get("source_timerange")})
 
         if "volume" in chgs:
@@ -718,9 +827,9 @@ def _apply_agent_changes_to_draft_in_place(
                     val=(after.get(group) or {}).get(axis)
                     if val!=(before.get(group) or {}).get(axis):
                         fields[group+"_"+axis]=val
+            for field in ("rotation","alpha"):
+                if before.get(field)!=after.get(field):fields[field]=after.get(field)
             if node["track_type"]=="video":
-                for field in ("rotation","alpha"):
-                    if before.get(field)!=after.get(field):fields[field]=after.get(field)
                 fb,fa=before.get("flip") or {},after.get("flip") or {}
                 for axis,field in (("horizontal","flip_horizontal"),("vertical","flip_vertical")):
                     if fb.get(axis)!=fa.get(axis):fields[field]=fa.get(axis)
@@ -735,7 +844,12 @@ def _apply_agent_changes_to_draft_in_place(
     if any(op.get("action") in ("updated_timing","deleted_segment","pull_hand_timing") for op in applied_ops+pulled_user_edits):
         ends=[int(r.get("start",0))+int(r.get("duration",0)) for t in merged_dc.get("tracks",[])
               for seg in t.get("segments",[]) if (r:=seg.get("target_timerange"))]
-        if ends and max(ends)>int(merged_dc.get("duration") or 0):merged_dc["duration"]=max(ends)
+        old_end = max((int(r.get("start",0))+int(r.get("duration",0)) for t in dc.get("tracks",[])
+                       for seg in t.get("segments",[]) if (r:=seg.get("target_timerange"))),default=0)
+        old_duration = int(dc.get("duration") or 0)
+        # Preserve a manually authored tail. Only shrink an auto-sized timeline.
+        if old_duration <= old_end or max(ends,default=0)>old_duration:
+            merged_dc["duration"] = max(ends,default=0)
     return merged_dc, applied_ops + pulled_user_edits
 
 
@@ -775,7 +889,8 @@ def commit_draft_sync(
             "status": "conflict_stopped",
             "strategy": strategy,
             "committed": False,
-            "message": "已停止覆盖。若片段缺失、重复或换源请先核对手改；分支只按托管工程重建，不继承全部手改。",
+            "message": ("不支持原地合并。可用 create_project_variant 从托管时间线另建独立版本，不复制剪映独有字段。"
+                        if preview.get("can_fork_managed") else "已停止覆盖。请核对手改、轨道、片段和素材，勿从旧工程强行重建。"),
             "conflicts": preview.get("conflicts"),
             "recommended_strategy": preview["recommended_strategy"],
         }
@@ -846,8 +961,13 @@ def commit_draft_sync(
             "branch_draft_name": res["draft_name"],
         }
 
+    if (not preview["agent_changes"] and not preview["user_changes"]
+            and not preview["user_draft_modified"] and expected_revision==baseline["project_revision"]):
+        return dict(status="unchanged", strategy="merge",committed=False,planned_operations=[],
+                    project_revision=expected_revision, draft_path=str(target_draft),draft_content_hash=expected_draft_hash)
+
     # strategy == "merge" on plain_json with 0 conflicts
-    dc = json.loads((target_draft / "draft_content.json").read_text(encoding="utf-8"))
+    dc = json.loads((target_draft / "draft_content.json").read_bytes())
     proj_copy = copy.deepcopy(project)
     merged_dc, ops = _apply_agent_changes_to_draft_in_place(dc, proj_copy, baseline, preview)
 
@@ -863,23 +983,10 @@ def commit_draft_sync(
             "extra_top_keys_preserved": preview["extra_top_keys_preserved"],
         }
 
-    # 落盘前先备份完整回滚快照（原草稿 draft_content.json + 原托管工程）
+    # Publish the user's draft LAST. Stage byte-exact rollback files before changing managed state.
+    from contextlib import ExitStack
     snap_id = uuid.uuid4().hex
     hdir = _sync_history_dir(project_id)
-    snap_payload = {
-        "snapshot_id": snap_id,
-        "project_id": project_id,
-        "draft_path": str(target_draft),
-        "created_at": engine._now_iso(),
-        "before_baseline": baseline,
-        "before_project": dict(project),
-        "before_draft_content": dc,
-    }
-    (hdir / f"{snap_id}.json").write_text(json.dumps(snap_payload, ensure_ascii=False), encoding="utf-8")
-
-    # Publish the user's draft LAST. Stage byte-exact rollback files before changing managed state.
-    import hashlib
-    from contextlib import ExitStack
     dc_file = target_draft / "draft_content.json"
     pf, bf = engine._project_file(project_id), _baseline_file(project_id)
     snap = hdir / f"{snap_id}.json"
@@ -897,25 +1004,44 @@ def commit_draft_sync(
             raise ValueError("草稿已变更，停止合并")
         original_bytes=dc_file.read_bytes()
         if hashlib.sha256(original_bytes).hexdigest()!=expected_draft_hash:raise ValueError("草稿已变化")
-        raw=encode(merged_dc)
+        snap_payload = {
+            "snapshot_id": snap_id,
+            "project_id": project_id,
+            "draft_path": str(target_draft),
+            "created_at": engine._now_iso(),
+            "before_baseline": baseline,
+            "before_project": dict(project),
+            "before_draft_content": dc,
+            "before_draft_bytes_b64": base64.b64encode(original_bytes).decode("ascii"),
+        }
+        if json.loads(original_bytes)!=dc:
+            raise ValueError("草稿读取不一致，停止写入")
+        # Pull-only and metadata-only operations need no write to the user's current draft.
+        edit_draft = bool(preview["agent_changes"]) and merged_dc != dc
+        if not edit_draft:
+            merged_dc = dc
+        prefix = b"\xef\xbb\xbf" if original_bytes.startswith(b"\xef\xbb\xbf") else b""
+        raw = prefix+encode(merged_dc) if edit_draft else original_bytes
         new_hash=hashlib.sha256(raw).hexdigest()
-        tmp_dc=stage(dc_file,raw)
+        tmp_dc=stage(dc_file,raw) if edit_draft else None
         previous={p:p.read_bytes() for p in (pf,bf)}
         rollback={p:stage(p,v) for p,v in previous.items()}
         if cc.sources(baseline["baseline_segments"])!=preview["source_stamps"]:raise ValueError("提交前素材变化")
         barrier=cc.start(project_id,"merge",target_draft,snap)
         project["nodes"]=proj_copy["nodes"]
+        published_dc=False
         try:
             engine.save_project(project,expected_revision=expected_revision,_locked=True)
             canon=_canonicalize_plain_draft(merged_dc,baseline.get("node_segment_map"))
-            snap_payload.update(after_hash=new_hash,after_revision=engine.revision(project))
+            snap_payload.update(before_hash=expected_draft_hash,after_hash=new_hash,after_revision=engine.revision(project))
             new_baseline=dict(baseline,project_revision=engine.revision(project),
+                undo_snapshot_id=snap_id,undo_snapshot_digest=engine.digest(snap_payload),
                 draft_content_hash=new_hash,synced_at=engine._now_iso(),
                 baseline_project_nodes=project["nodes"],baseline_segments=canon["segments_by_id"],
                 baseline_tracks=_layout(merged_dc),baseline_top_keys=canon["top_level_keys"])
             from .native_text import capture_sources
             fresh=capture_sources(new_baseline["baseline_segments"])
-            if any(preview["source_stamps"].get(sid)!=v for sid,v in fresh.items()):raise ValueError("素材在合并期间变化")
+            if any(fresh.get(sid)!=v for sid,v in preview["source_stamps"].items() if sid in fresh):raise ValueError("素材在合并期间变化")
             new_baseline["source_stamps"]=fresh
             new_baseline["node_segment_map"]=[dict(m,material_id=canon["segments_by_id"][m["segment_id"]]["material_id"])
                 for m in baseline["node_segment_map"] if m["segment_id"] in canon["segments_by_id"]]
@@ -926,16 +1052,21 @@ def commit_draft_sync(
             if json.loads(pf.read_bytes())!=json.loads(encode(project)) or load_sync_baseline(project_id)!=json.loads(encode(new_baseline)) or json.loads(snap.read_bytes())!=json.loads(encode(snap_payload)):
                 raise OSError("发布前工程、基线或快照未写入")
             if _draft_content_hash(target_draft)!=expected_draft_hash:raise ValueError("发布前手改")
-            tmp_dc.replace(dc_file)
+            if edit_draft:
+                tmp_dc.replace(dc_file)
+                published_dc=True
             _verify(project,new_baseline,target_draft,new_hash)
             if cc.sources(new_baseline["baseline_segments"])!=fresh:raise ValueError("写入期间素材变化")
             barrier.unlink()
         except BaseException:
             failed=[]
             try:
-                if _draft_content_hash(target_draft)==new_hash and new_hash!=expected_draft_hash:
+                cur_dc_hash=_draft_content_hash(target_draft)
+                if cur_dc_hash==new_hash and new_hash!=expected_draft_hash:
                     stage(dc_file,original_bytes).replace(dc_file)
                     if dc_file.read_bytes()!=original_bytes:failed.append(dc_file.name)
+                elif published_dc and cur_dc_hash!=expected_draft_hash:
+                    failed.append(dc_file.name)
             except OSError:failed.append(dc_file.name)
             for path in (bf,pf):
                 try:
@@ -957,6 +1088,7 @@ def commit_draft_sync(
         "draft_content_hash": new_hash,
         "draft_path": str(target_draft),
         "applied_operations": ops,
+        "draft_edited": edit_draft,
         "user_changes_preserved": preview["user_changes"],
         "unknown_tracks_preserved": preview["unknown_tracks_preserved"],
         "extra_top_keys_preserved": preview["extra_top_keys_preserved"],
@@ -968,13 +1100,33 @@ def restore_draft_sync(project_id: str, undo_sync_id: str, commit: bool = False)
     import re
     if not re.fullmatch(r"[a-f0-9]{32}", undo_sync_id or ""):
         raise ValueError("无效的 undo_sync_id")
+    current = engine.load_project(project_id)
+    project_id = current["project_id"]
     snap_file = _sync_history_dir(project_id) / f"{undo_sync_id}.json"
     if not snap_file.is_file():
         raise FileNotFoundError(f"未找到同步恢复快照: {undo_sync_id}")
-    snap = json.loads(snap_file.read_text(encoding="utf-8"))
-    target_draft = Path(snap["draft_path"])
-    current = engine.load_project(project_id)
     bf = load_sync_baseline(project_id) or {}
+    try:
+        snap = json.loads(snap_file.read_bytes())
+        target_draft = Path(snap["draft_path"])
+        old = snap["before_project"]
+        old_base = snap["before_baseline"]
+        if (snap["snapshot_id"] != undo_sync_id or snap["project_id"] != project_id
+                or old["project_id"] != project_id or old_base["project_id"] != project_id
+                or Path(old["last_synced_draft"]).resolve() != target_draft.resolve()
+                or Path(old_base["draft_path"]).resolve() != target_draft.resolve()
+                or (bf.get("undo_snapshot_digest") and
+                    (bf.get("undo_snapshot_id")!=undo_sync_id or engine.digest(snap)!=bf["undo_snapshot_digest"]))):
+            raise ValueError("快照与工程或基线不匹配")
+        if snap.get("before_draft_bytes_b64"):
+            restore_bytes = base64.b64decode(snap["before_draft_bytes_b64"],validate=True)
+        else:
+            restore_bytes = json.dumps(snap["before_draft_content"],ensure_ascii=False,separators=(",",":")).encode()
+        if (json.loads(restore_bytes)!=snap["before_draft_content"] or
+                (snap.get("before_hash") and hashlib.sha256(restore_bytes).hexdigest()!=snap["before_hash"])):
+            raise ValueError("快照原稿字节与原稿内容不符")
+    except (ValueError,KeyError,TypeError,AttributeError,OverflowError) as exc:
+        return dict(status="conflict_stopped",committed=False,message=f"快照损坏或不属于本次合并，未写入：{exc}")
     def safe():
         return (snap.get("project_id")==project_id and snap.get("before_baseline")
                 and not target_draft.is_symlink() and not target_draft.is_junction()
@@ -1008,24 +1160,29 @@ def restore_draft_sync(project_id: str, undo_sync_id: str, commit: bool = False)
             cleanup.callback(temp.unlink,missing_ok=True)
             temp.write_bytes(raw)
             return temp
-        tmp_dc=stage(dc_file,json.dumps(snap["before_draft_content"],ensure_ascii=False,separators=(",",":")).encode())
+        tmp_dc=stage(dc_file,restore_bytes)
         pf,bfile=engine._project_file(project_id),_baseline_file(project_id)
         original={p:p.read_bytes() for p in (pf,bfile,dc_file)}
         rollback={p:stage(p,v) for p,v in original.items()}
         desired=tmp_dc.read_bytes()
-        report=cc.source_report(snap["before_baseline"],cc.sources(snap["before_baseline"]["baseline_segments"]))
+        restored_baseline = copy.deepcopy(snap["before_baseline"])
+        report=cc.source_report(restored_baseline,cc.sources(restored_baseline["baseline_segments"]))
         if report["changed_sources"] or report["missing_source_baselines"]:raise ValueError("恢复所需素材未通过校验")
         barrier=cc.start(project_id,"restore",target_draft,snap_file)
         proj["nodes"]=snap["before_project"]["nodes"]
         try:
             engine.save_project(proj,expected_revision=snap["after_revision"],_locked=True)
-            stage(bfile,json.dumps(snap["before_baseline"],ensure_ascii=False).encode()).replace(bfile)
+            stage(bfile,json.dumps(restored_baseline,ensure_ascii=False).encode()).replace(bfile)
             if (json.loads(pf.read_bytes())!=json.loads(json.dumps(proj))
-                or load_sync_baseline(project_id)!=snap["before_baseline"]
+                or load_sync_baseline(project_id)!=restored_baseline
                 or _draft_content_hash(target_draft)!=snap["after_hash"]):
                 raise OSError("恢复前校验失败")
-            tmp_dc.replace(dc_file)
-            if dc_file.read_bytes()!=desired:raise OSError("恢复草稿写入失败")
+            if original[dc_file]!=desired:
+                tmp_dc.replace(dc_file)
+            if (dc_file.read_bytes()!=desired
+                or json.loads(pf.read_bytes())!=json.loads(json.dumps(proj))
+                or load_sync_baseline(project_id)!=restored_baseline):
+                raise OSError("恢复草稿或托管文件回读校验失败")
             barrier.unlink()
         except BaseException as exc:
             failed=[]

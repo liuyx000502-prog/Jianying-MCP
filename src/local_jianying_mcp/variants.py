@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,15 @@ def _load_manifest(project_id: str) -> dict[str, Any]:
 
 
 def _save_manifest(project_id: str, manifest: dict[str, Any]) -> None:
-    _manifest_file(project_id).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    target = _manifest_file(project_id)
+    tmp = target.with_suffix("."+uuid.uuid4().hex+".tmp")
+    try:
+        tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        tmp.replace(target)
+        if json.loads(target.read_bytes()) != manifest:
+            raise OSError("版本清单写入校验失败")
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _clean_variant_name(name: str) -> str:
@@ -56,12 +65,27 @@ def create_project_variant(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """从主工程基线（或指定版本）分出独立可编辑版本方案，共享原始素材引用，零素材拷贝。"""
+    pid = engine.load_project(project_id)["project_id"]
+    with engine.project_guard(pid):
+        return _create_variant(pid,variant_name,note,from_variant,overwrite)
+
+
+def _check_source(proj):
+    from . import sync_guard
+    pid = proj["project_id"]
+    if not proj.get("last_synced_draft") and not sync_guard._baseline_file(pid).exists():
+        return
+    preview = sync_guard.preview_draft_sync(pid)
+    if (preview.get("missing_source_baselines") or preview.get("changed_sources")
+            or preview.get("user_changes") or preview.get("sync_mode") in ("blocked","recovery_required")
+            or preview.get("project_revision") != engine.revision(proj)
+            or (preview.get("conflicts") and not preview.get("can_fork_managed"))):
+        raise ValueError("先核对并回填原工程手改，再创建版本")
+
+
+def _create_variant(project_id,variant_name,note,from_variant,overwrite):
     base_proj = engine.load_project(project_id)
-    if base_proj.get("last_synced_draft"):
-        from . import sync_guard
-        preview=sync_guard.preview_draft_sync(project_id)
-        if preview.get("conflicts") or preview.get("missing_source_baselines") or preview.get("user_changes") or preview.get("sync_mode") in ("blocked","recovery_required"):
-            raise ValueError("先核对并回填主工程手改，再创建版本")
+    _check_source(base_proj)
     vname = _clean_variant_name(variant_name)
     manifest = _load_manifest(project_id)
 
@@ -82,6 +106,7 @@ def create_project_variant(
         if not src_entry:
             raise KeyError(f"未找到源版本: {from_variant}")
         src_proj = engine.load_project(src_entry["variant_project_id"])
+        _check_source(src_proj)
     else:
         src_proj = base_proj
 
@@ -97,12 +122,17 @@ def create_project_variant(
     var_proj["variant_name"] = vname
     var_proj["variant_note"] = note
     var_proj["last_synced_draft"] = None
+    for field in ("revision_receipts","plan_receipts","active_variant"):
+        var_proj.pop(field,None)
     var_proj["created_at"] = engine._now_iso()
     var_proj["updated_at"] = engine._now_iso()
     from . import sync_guard
     with engine.project_guard(var_pid):
-        if var_file.exists() and (not overwrite or engine.load_project(var_pid).get("last_synced_draft")):
-            raise ValueError("已有版本正在追踪或不可覆盖")
+        if var_file.exists():
+            current = engine.load_project(var_pid)
+            if (not overwrite or current.get("last_synced_draft") or current.get("parent_project_id")!=project_id
+                    or current.get("variant_name")!=vname or var_pid==src_proj["project_id"]):
+                raise ValueError("已有版本正在追踪或不可覆盖")
         if sync_guard._baseline_file(var_pid).exists():raise ValueError("版本已有草稿基线，不能重置")
         engine.save_project(var_proj,_locked=True)
 
@@ -269,11 +299,15 @@ def select_project_variant(
             "target_node_count": len(var_proj.get("nodes", [])),
         }
 
-    for k in ("nodes", "width", "height", "fps", "fps_rational"):
+    for k in ("nodes", "width", "height", "fps"):
         if k in var_proj:
             base_proj[k] = copy.deepcopy(var_proj[k])
+    if "fps_rational" in var_proj:
+        base_proj["fps_rational"] = copy.deepcopy(var_proj["fps_rational"])
+    else:
+        base_proj.pop("fps_rational", None)
     base_proj["active_variant"] = vname
-    engine.save_project(base_proj)
+    engine.save_project(base_proj, expected_revision=before_rev)
 
     return {
         "status": "selected",
@@ -306,11 +340,15 @@ def restore_variant_baseline(project_id: str, commit: bool = False) -> dict[str,
             "baseline_node_count": len(base_snap.get("nodes", [])),
         }
 
-    for k in ("nodes", "width", "height", "fps", "fps_rational"):
+    for k in ("nodes", "width", "height", "fps"):
         if k in base_snap:
             proj[k] = copy.deepcopy(base_snap[k])
+    if "fps_rational" in base_snap:
+        proj["fps_rational"] = copy.deepcopy(base_snap["fps_rational"])
+    else:
+        proj.pop("fps_rational", None)
     proj["active_variant"] = "baseline"
-    engine.save_project(proj)
+    engine.save_project(proj, expected_revision=before_rev)
 
     return {
         "status": "restored",

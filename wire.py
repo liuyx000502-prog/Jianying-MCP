@@ -2,10 +2,15 @@ import asyncio,json,os,sys,tempfile,subprocess
 from pathlib import Path
 from mcp import ClientSession,StdioServerParameters
 from mcp.client.stdio import stdio_client
-root=Path.cwd()
+root=Path(__file__).resolve().parent
 async def run(home):
     d=home/'drafts';d.mkdir()
-    env=dict(os.environ,LOCAL_JIANYING_HOME=str(home),LOCAL_JIANYING_DRAFTS_DIR=str(d))
+    cache=home/"cache"
+    cache.mkdir()
+    env=dict(os.environ,LOCAL_JIANYING_HOME=str(home),LOCAL_JIANYING_DRAFTS_DIR=str(d),LOCAL_JIANYING_CACHE_DIR=str(cache))
+    if "--online" not in sys.argv:
+        env.update(LOCAL_JIANYING_DISABLE_NATIVE="1",LOCAL_JIANYING_TRANSPORT="stdio",
+                   LOCAL_JIANYING_FFMPEG=str(root/"runtime"/"ffmpeg.exe"),LOCAL_JIANYING_FFPROBE=str(root/"runtime"/"ffprobe.exe"))
     params=StdioServerParameters(command=sys.executable,args=['-E','-s','-B','-X','utf8',str(root/'server.py')],env=env)
     if "--generated" in sys.argv:
         entry=json.loads((root/"mcpServers.generated.json").read_text("utf8"))["mcpServers"]["local-jianying"]
@@ -14,7 +19,7 @@ async def run(home):
     async with stdio_client(params) as streams,ClientSession(*streams) as s:
         init=(await s.initialize()).server_info
         names={tool.name for tool in (await s.list_tools()).tools}
-        assert len(names)==85 and init.version=="3.5.0" and {"explore_online_resources","add_selected_sticker"}<=names
+        assert len(names)==85 and init.version=="3.7.0" and {"explore_online_resources","add_selected_sticker"}<=names
         print(init,len(names))
         async def call(tool,**args):
             r=await s.call_tool(tool,args)
@@ -65,5 +70,15 @@ async def run(home):
         v=await call('preview_timeline_clip',project_id=p,cut_at_sec=1,window_sec=.5,include_audio=False)
         assert Path(v["output_path"]).stat().st_size>0
         print("PASS stdio rough/fine, independent tracks, animation ID, preview, merge, undo")
+        pid = "多端 重试"
+        await call("create_project",name=pid,width=160,height=90,fps=25)
+        rev = (await call("find_nodes",project_id=pid))["revision"]
+        plan = dict(project_id=pid,expected_revision=rev,request_id="wire_batch",auto_sync_jianying=False,
+                    plan=dict(text_clips=[dict(text="小样",start_frame=0,duration_frames=10)]))
+        first = await call("apply_edit_plan",**plan)
+        second = await call("apply_edit_plan",**plan)
+        assert first["managed_saved"] and second["status"]=="already_applied" and first["added"]==second["added"]
+        assert (await call("find_nodes",project_id=pid))["matched_count"]==1
+        print("PASS stdio idempotent batch, UTF-8, frame inputs")
 with tempfile.TemporaryDirectory() as t:asyncio.run(run(Path(t)))
 

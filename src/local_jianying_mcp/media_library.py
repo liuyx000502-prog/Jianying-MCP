@@ -273,6 +273,9 @@ def scan_media_library(
             and cached.get("mtime_ns") == st.st_mtime_ns
             and cached.get("content_sha256")
         ):
+            cached = dict(cached)
+            if cached.get("sharpness_score") is not None:
+                cached["blur_candidate"] = float(cached["sharpness_score"]) < float(blur_threshold)
             assets.append(cached)
             reused_count += 1
         else:
@@ -369,6 +372,7 @@ def relink_project_media(
 
     # 先为现有存在文件记录内容指纹，便于后续离线后可重连
     fingerprints = project.setdefault("media_fingerprints", {})
+    before_fp = dict(fingerprints)
     for n in project["nodes"]:
         fp = n.get("file_path")
         if fp and Path(fp).is_file() and fp not in fingerprints:
@@ -421,6 +425,7 @@ def relink_project_media(
         name_hits = candidates_by_name.get(orig_name, [])
 
         if target_sha:
+            target_sha = str(target_sha).strip().lower()
             sha_hits = candidates_by_sha.get(target_sha, [])
             if len(sha_hits) == 1:
                 new_path = sha_hits[0]["path"]
@@ -466,8 +471,8 @@ def relink_project_media(
             else:
                 unresolved.append({"node_id": nid, "old_path": fp, "reason": "missing_fingerprint_and_no_candidate"})
 
-    if commit and (relinked or fingerprints):
-        engine.save_project(project)
+    if commit and (relinked or fingerprints != before_fp):
+        engine.save_project(project, expected_revision=rev)
 
     return {
         "project_id": project_id,

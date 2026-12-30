@@ -42,12 +42,12 @@ def request(args):
     p=res.get("payload") or {}
     if not res.get("ok") or p.get("err_code")!=0:
         msg=str(p.get("err_msg","")).lower()
+        if any(x in msg for x in ("network timeout","connection reset","timed out","timeout","网络超时","连接超时")):
+            raise TransientDownload("剪映网络超时")
         if any(x in msg for x in ("会员已过期","会员已失效","vip expired","membership expired")):
             raise ValueError("剪映提示会员已失效，该资源不可用；停止操作")
         if any(x in msg for x in ("登录","login","sign in","未授权","权限","vip","payment","付费","积分","paid","credits","denied","unauthorized","购买","会员")):
             raise ValueError("剪映提示登录、授权或付费限制；停止操作，不能推断会员已过期")
-        if any(x in msg for x in ("network timeout","connection reset","网络超时","连接超时")):
-            raise TransientDownload("剪映网络超时")
         raise ValueError("剪映素材请求失败；请核对客户端和网络，勿自动重复下载")
     return p.get("result") or {}
 
@@ -84,7 +84,7 @@ def restriction(item):
     if enabled("is_expired"):return "expired"
     if any(enabled(k) for k in ("is_paid","need_purchase","is_pay","need_pay","requires_payment","requires_credits")):return "paid"
     if enabled("is_svip") or enabled("is_svip_only") or enabled("requires_svip"):
-        if rights.get("account_access") not in ("allowed","granted"):return "svip_unconfirmed"
+        if rights.get("account_access") not in (True,"allowed","granted"):return "svip_unconfirmed"
     return None
 
 def row(t,item):
@@ -94,8 +94,9 @@ def row(t,item):
     vip=item.get("is_vip")
     if rights.get("premium_tag") is True or catalog.obj(item.get("extra")).get("is_vip") is True:vip=True
     access=rights.get("account_access")
+    if access is True:access="allowed"
     if access is False:access="denied"
-    if access not in (None,True,"unknown","allowed","denied","expired","granted"):access="unrecognized"
+    if access not in (None,"unknown","allowed","denied","expired","granted"):access="unrecognized"
     cats=CATS.get(t,[t])
     hits=[r for cat in cats for r in catalog.lookup(cat,resource_id=rid)["matches"] if r.get("compilable") and r["source"] not in ("disk_only","local_observation","selected")]
     if len(hits)==1:
@@ -212,7 +213,7 @@ def acquire(asset_type,rid,check_only=False,probe_slot=None,member_state=None,ri
     if not selected(t,rid) and r["cache_status"]=="valid_payload":
         # Reuse only an exact, validated current package. Never transplant another account's files.
         version=str(items[0].get("md5") or "")
-        cached=cache_hit(t,rid,version,(r["binding"] or {}).get("effect_id"))
+        cached=cache_hit(t,rid,version,(r["binding"] or {}).get("effect_id") or items[0].get("effect_id"))
         if cached:
             destination=dynamic.folder(t,rid)
             destination.mkdir(parents=True,exist_ok=True)
@@ -241,7 +242,11 @@ def acquire(asset_type,rid,check_only=False,probe_slot=None,member_state=None,ri
     try:
         result=request(["download","--type",t,"--resource-id",rid,"--resource-dir",str(target.resolve())])
     except (ValueError,TimeoutError,ConnectionError,subprocess.TimeoutExpired) as exc:
-        if isinstance(exc,ValueError) and not isinstance(exc,TransientDownload) and str(exc).strip().lower() not in ("timeout","network timeout","timed out","网络超时"):raise
+        if isinstance(exc,ValueError) and not isinstance(exc,TransientDownload) and str(exc).strip().lower() not in ("timeout","network timeout","timed out","网络超时"):
+            try:
+                if target.is_dir() and not any(target.iterdir()):target.rmdir()
+            except OSError:pass
+            raise
         if target!=folder:raise ValueError("重试仍超时，停止并核对客户端") from exc
         marker=folder/"transient.json"
         temp=folder/".transient.tmp"
@@ -252,8 +257,11 @@ def acquire(asset_type,rid,check_only=False,probe_slot=None,member_state=None,ri
     ok=(str(result.get("resource_id"))==rid and p.is_relative_to(target.resolve()) and p.exists()
         and (catalog._inspect_version(p,t)["downloaded"] if p.is_dir() else p.stat().st_size>0))
     if ok:
-        (folder/"package.ref").write_text(str(p.relative_to(folder.resolve())),"utf8")
+        ref_file=folder/"package.ref"
+        ref_file.write_text(str(p.relative_to(folder.resolve())),"utf8")
         ok=bool(selected(t,rid))
+        if not ok:
+            ref_file.unlink(missing_ok=True)
         catalog.clear_cache()
         r["selected_package"]=ok
         if ok:
@@ -279,13 +287,23 @@ def selected(t,rid):
     if not marker.is_file():
         pointer=base/"cache.ref"
         if not pointer.is_file():return None
-        rel=Path(pointer.read_text("utf8"))
-        if len(rel.parts)!=3 or rel.parts[0]!="effect":return None
-        hit=cache_hit(t,rid,rel.name,rel.parts[1])
-        return hit if hit and hit.relative_to(catalog.get_cache_root())==rel else None
-    p=(base/marker.read_text("utf8")).resolve()
-    if p.is_relative_to(base) and p.is_dir() and catalog._inspect_version(p,t)["downloaded"]:return p
-    if p.is_relative_to(base) and p.is_file() and p.stat().st_size and t=="font" and p.suffix.lower() in (".ttf",".otf",".ttc"):return p
+        try:
+            raw_rel=pointer.read_text("utf8").strip()
+            if not raw_rel:return None
+            rel=Path(raw_rel)
+            if len(rel.parts)!=3 or rel.parts[0]!="effect":return None
+            hit=cache_hit(t,rid,rel.name,rel.parts[1])
+            return hit if hit and hit.relative_to(catalog.get_cache_root())==rel else None
+        except OSError:
+            return None
+    try:
+        raw_ref=marker.read_text("utf8").strip()
+        if not raw_ref:return None
+        p=(base/raw_ref).resolve()
+        if p.is_relative_to(base) and p.is_dir() and catalog._inspect_version(p,t)["downloaded"]:return p
+        if p.is_relative_to(base) and p.is_file() and p.stat().st_size and t=="font" and p.suffix.lower() in (".ttf",".otf",".ttc"):return p
+    except OSError:
+        return None
     return None
 
 def bind_selected(dc_file,verified):

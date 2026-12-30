@@ -74,21 +74,30 @@ def _detect_silence_intervals(
         "info",
         "-i",
         media_path,
+        "-vn",
         "-af",
         f"silencedetect=noise={noise_db:.1f}dB:d={min_silence_sec:.3f}",
         "-f",
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=0x08000000 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+    )
     stderr = proc.stderr or ""
     silences: list[tuple[float, float]] = []
     cur_start: float | None = None
     for line in stderr.splitlines():
-        ms = re.search(r"silence_start:\s*([\d.]+)", line)
+        ms = re.search(r"silence_start:\s*([-\d.]+)", line)
         if ms:
             cur_start = float(ms.group(1))
-        me = re.search(r"silence_end:\s*([\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)", line)
+        me = re.search(r"silence_end:\s*([-\d.]+)\s*\|\s*silence_duration:\s*([-\d.]+)", line)
         if me:
             end_s = float(me.group(1))
             dur_s = float(me.group(2))

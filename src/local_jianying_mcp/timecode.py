@@ -102,6 +102,26 @@ def frame_to_us(frame: int, fps: int | float | str | Fraction) -> int:
     return int(round(us_frac))
 
 
+def node_interval(node, fps):
+    """Half-open timeline interval, evaluated once in the project timebase."""
+    start = (frame_to_fraction_sec(node["start_frame"], fps) if node.get("start_frame") is not None
+             else Fraction(str(node["start_sec"])))
+    length = (frame_to_fraction_sec(node["duration_frames"], fps) if node.get("duration_frames") is not None
+              else Fraction(str(node["duration_sec"])))
+    if start < 0 or length <= 0:
+        raise ValueError("非法时间范围")
+    return start, start + length
+
+
+def target_us(node, fps):
+    # Round endpoints, never independent start and length (e.g. adjacent frames at 24 fps).
+    left, right = node_interval(node, fps)
+    start, end = sec_to_us(left), sec_to_us(right)
+    if end <= start:
+        raise ValueError("片段时长不足 1 微秒")
+    return start, end - start
+
+
 def sec_to_us(sec: float | Fraction) -> int:
     if isinstance(sec, Fraction):
         return int(round(sec * 1_000_000))

@@ -58,7 +58,7 @@ def run_all() -> None:
         assert Path(engine.BASE_DIR).resolve() == home.resolve()
         assert engine.detect_jianying_drafts_dir().resolve() == drafts.resolve()
         env_state = json.loads(server.get_environment_state())
-        assert env_state["version"] == "3.5.0"
+        assert env_state["version"] == "3.7.0"
 
         files = gen.generate_all(media_dir)
 

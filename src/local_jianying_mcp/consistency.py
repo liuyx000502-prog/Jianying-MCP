@@ -54,8 +54,13 @@ def source_report(base,stamps):
     weak=[]
     for sid,now in stamps.items():
         prev=prior.get(sid)
-        if prev and (len(prev) not in (4,5) or prev!=now[:len(prev)]):changed.append(sid)
-        elif not prev or len(prev)<5:weak.append(sid)
+        if prev:
+            if len(prev)==5 and len(now)==5:
+                if prev[2]!=now[2] or prev[4]!=now[4]:
+                    changed.append(sid)
+            elif len(prev) not in (4,5) or prev!=now[:len(prev)]:
+                changed.append(sid)
+        if not prev or len(prev)<5:weak.append(sid)
     return dict(source_stamps=stamps,changed_sources=sorted(changed),missing_source_baselines=sorted(weak),
                 source_digest=e.digest([base.get("project_id"),base.get("draft_path"),stamps]))
 
